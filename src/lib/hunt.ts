@@ -6,8 +6,8 @@
  * ways that both look like working code:
  *
  *   1. An unscoped `from:` on a compromised partner-district account matched that person's
- *      ordinary mail — "Cross Country", "Weather Protocol for Northfield", "2026 Northfield
- *       Invite". The account was genuinely compromised for a few days and is a
+ *      ordinary mail — "Cross Country", "Weather Protocol for Northfield", "2026
+ *      Northfield Invite". The account was genuinely compromised for a few days and is a
  *      genuine colleague either side of that. Sender alone cannot tell the two apart. This
  *      is the same fact that makes `assertSweepSafe()` refuse a from:-only sweep.
  *
