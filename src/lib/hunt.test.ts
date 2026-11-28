@@ -10,19 +10,19 @@ function ioc(p: Partial<HuntableIoc> & { value: string; kind: string }): Huntabl
 describe('huntTerms', () => {
   it('scopes a sender to a window around firstSeen', () => {
     const t = huntTerms(
-      [ioc({ value: 'mmcbride@partner-district.example', kind: 'SENDER', firstSeen: new Date('2026-09-08T00:00:00Z') })],
+      [ioc({ value: 'rblake@partner-district.example', kind: 'SENDER', firstSeen: new Date('2026-09-08T00:00:00Z') })],
       5
     );
-    expect(t).toEqual(['(from:mmcbride@partner-district.example after:2026/09/03 before:2026/09/13)']);
+    expect(t).toEqual(['(from:rblake@partner-district.example after:2026/09/03 before:2026/09/13)']);
   });
 
   it('never emits a bare from:, even when firstSeen is null', () => {
     // The regression that mattered. A partner-district account is compromised for days and
     // is the real person either side of that; unscoped, it matches their whole career.
-    const t = huntTerms([ioc({ value: 'mmcbride@partner-district.example', kind: 'SENDER', firstSeen: null })], 5);
+    const t = huntTerms([ioc({ value: 'rblake@partner-district.example', kind: 'SENDER', firstSeen: null })], 5);
     expect(t[0]).toContain('after:');
     expect(t[0]).toContain('before:');
-    expect(t[0]).not.toBe('from:mmcbride@partner-district.example');
+    expect(t[0]).not.toBe('from:rblake@partner-district.example');
   });
 
   it('falls back to addedAt when firstSeen is null', () => {
@@ -49,13 +49,13 @@ describe('huntTerms', () => {
 
 describe('attribute', () => {
   const iocs = [
-    ioc({ value: 'mmcbride@partner-district.example', kind: 'SENDER' }),
+    ioc({ value: 'rblake@partner-district.example', kind: 'SENDER' }),
     ioc({ value: 'Download Transcript Record PDF', kind: 'LURE_STRING' })
   ];
 
   it('credits the sender when the From matches', () => {
-    const hit = attribute('Mia McBride <mmcbride@partner-district.example>', 'Cross Country', iocs);
-    expect(hit?.value).toBe('mmcbride@partner-district.example');
+    const hit = attribute('Rory Blake <rblake@partner-district.example>', 'Cross Country', iocs);
+    expect(hit?.value).toBe('rblake@partner-district.example');
   });
 
   it('credits a lure only when it is actually in the subject', () => {
@@ -70,12 +70,12 @@ describe('attribute', () => {
   });
 
   it('is case-insensitive on both sides', () => {
-    expect(attribute('MMCBRIDE@PARTNER-DISTRICT.EXAMPLE', null, iocs)?.kind).toBe('SENDER');
+    expect(attribute('RBLAKE@PARTNER-DISTRICT.EXAMPLE', null, iocs)?.kind).toBe('SENDER');
     expect(attribute('x@y.org', 'download transcript record pdf', iocs)?.kind).toBe('LURE_STRING');
   });
 
   it('prefers the sender when both could match', () => {
-    const hit = attribute('mmcbride@partner-district.example', 'Download Transcript Record PDF', iocs);
+    const hit = attribute('rblake@partner-district.example', 'Download Transcript Record PDF', iocs);
     expect(hit?.kind).toBe('SENDER');
   });
 

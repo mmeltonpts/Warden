@@ -101,8 +101,8 @@ export async function run() {
 
   /**
    * A compromised account is hostile for a few days and is the real person either side of
-   * that. The first dry run matched "Weather Protocol for New Prairie", "Cross Country" and
-   * "2026 New Prairie Invite" against a compromised athletic director — genuine athletics
+   * that. The first dry run matched "Weather Protocol for Northfield", "Cross Country" and
+   * "2026 Northfield Invite" against a compromised athletic director — genuine athletics
    * mail from a genuine colleague, indistinguishable from the attack by sender alone.
    *
    * This is the sweep lesson in a new place: a from:-only scope of one partner-district
