@@ -73,22 +73,45 @@ async function closeVerify(formData: FormData) {
   redirect('/verify?tab=staff');
 }
 
+// A NO / hidden verification is a likely takeover. It stays at the top of this page and in the
+// banner on every page until someone says what they did — a note is required, so "handled"
+// always means something a later reader can check.
+async function markHandled(formData: FormData) {
+  'use server';
+  const u = await currentUser();
+  if (!u || u.role === 'ANALYST') redirect('/login');
+  const id = String(formData.get('id') ?? '');
+  const note = String(formData.get('note') ?? '').trim().slice(0, 500);
+  if (!note) redirect(`/verify?tab=staff&need=note#v-${id}`);
+  const v = await prisma.wardenSignInVerify.findUnique({ where: { id } });
+  if (!v || v.handledAt) redirect('/verify?tab=staff');
+  await prisma.wardenSignInVerify.update({
+    where: { id }, data: { handledAt: new Date(), handledBy: u.email, handledNote: note }
+  });
+  await prisma.wardenAudit.create({
+    data: { operator: u.email, action: 'signin_verify_handled', target: v.mailbox, detail: `${v.state} ${v.code}: ${note}` }
+  }).catch(() => undefined);
+  revalidatePath('/', 'layout');
+  redirect('/verify?tab=staff');
+}
+
 export default async function VerifyPage({
   searchParams
 }: {
-  searchParams: Promise<{ tab?: string; building?: string }>;
+  searchParams: Promise<{ tab?: string; building?: string; need?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
   if (user.role === 'ANALYST') return <div className="card text-sm">Verification is available to RESPONDER and ADMIN.</div>;
 
-  const { tab: tabParam, building } = await searchParams;
+  const { tab: tabParam, building, need } = await searchParams;
   const tab = tabParam === 'students' ? 'students' : 'staff';
   const s = await getSettings(prisma);
 
-  const [openVerify, openStudents] = await Promise.all([
+  const [openVerify, openStudents, denied] = await Promise.all([
     prisma.wardenSignInVerify.count({ where: { state: 'SENT' } }),
-    prisma.wardenStudentVpnNotice.count({ where: { state: 'QUEUED' } })
+    prisma.wardenStudentVpnNotice.count({ where: { state: 'QUEUED' } }),
+    prisma.wardenSignInVerify.findMany({ where: { state: { in: ['DENIED', 'HIDDEN'] }, handledAt: null }, orderBy: { sentAt: 'desc' } })
   ]);
 
   const tabLink = (k: string, label: string, n: number) => (
@@ -122,7 +145,7 @@ export default async function VerifyPage({
       </header>
 
       <div className="flex flex-wrap gap-1.5 text-xs">
-        {tabLink('staff', 'Staff verification', openVerify)}
+        {tabLink('staff', 'Staff verification', openVerify + denied.length)}
         {tabLink('students', 'Student VPN', openStudents)}
       </div>
 
@@ -132,6 +155,50 @@ export default async function VerifyPage({
             <div className="card text-sm text-text-muted">
               Staff verification is off. Turn it on under <a href="/settings?tab=Verify" className="underline">Settings → Verify</a> (you also need a reply mailbox and email notifications on).
             </div>
+          )}
+          {denied.length > 0 && (
+            <section className="rounded border-2 p-3" style={{ borderColor: 'rgb(var(--danger))', background: 'rgb(var(--danger) / 0.08)' }}>
+              <h2 className="text-sm font-semibold text-danger">Needs action — they said it was NOT them ({denied.length})</h2>
+              <p className="mb-2 text-xs text-text-muted">
+                Treat each as a likely takeover: reset the password, revoke sessions, and run an account check (filters, forwarding,
+                delegates, OAuth grants). Then record what you did — the note is kept with the verification and in the audit log.
+              </p>
+              <div className="space-y-2">
+                {denied.map((v) => {
+                  const checks = parseChecks(v.checks);
+                  return (
+                    <div key={v.id} id={`v-${v.id}`} className="card text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="pill pill-critical">{v.state === 'HIDDEN' ? 'EMAIL HIDDEN' : 'SAID NO'}</span>
+                        <strong>{v.mailbox}</strong>
+                        <a href={`/accounts?user=${encodeURIComponent(v.mailbox)}`} className="text-xs underline">account check</a>
+                      </div>
+                      <div className="mt-1 text-xs text-text-muted">
+                        signed in {fmt(v.signInTs)} · {v.netOrg ?? '?'}{v.geo ? ` (${v.geo})` : ''}{v.ip ? ` · ${v.ip}` : ''} · emailed {fmt(v.sentAt)}
+                        {v.closedAt ? ` · decided ${fmt(v.closedAt)}` : ''}
+                      </div>
+                      {v.replyExcerpt && <blockquote className="mt-1 border-l-2 pl-2 text-xs">&ldquo;{v.replyExcerpt}&rdquo;</blockquote>}
+                      {v.filterFound && <div className="mt-1 text-xs">Filter found: {v.filterFound}</div>}
+                      {checks.length > 0 && (
+                        <ul className="mt-1 text-xs text-text-muted">
+                          {checks.slice(-4).map((c, i) => <li key={i}>· {c.label}: {c.detail}</li>)}
+                        </ul>
+                      )}
+                      <form action={markHandled} className="mt-2 flex flex-wrap items-center gap-2">
+                        <input type="hidden" name="id" value={v.id} />
+                        <input
+                          name="note" required maxLength={500}
+                          placeholder="What was done, e.g. pw reset + sessions revoked, no forwarding found"
+                          className="min-w-[18rem] flex-1 rounded border bg-bg-elevated px-3 py-1.5 text-xs"
+                        />
+                        <PendingButton className="btn btn-primary text-xs" pending="Saving…">Mark handled</PendingButton>
+                        {need === 'note' && <span className="text-xs text-danger">A note is required.</span>}
+                      </form>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           )}
           {vRows.length === 0 ? (
             <p className="text-sm text-text-muted">Nothing yet. A verification email is sent after a risky VPN or foreign staff sign-in.</p>
@@ -176,7 +243,11 @@ export default async function VerifyPage({
                         <td className="td">{v.mailbox}</td>
                         <td className="td text-xs">{v.netOrg ?? '?'}{v.geo ? ` (${v.geo})` : ''}</td>
                         <td className="td text-xs">{fmt(v.signInTs)}</td>
-                        <td className="td text-xs text-text-muted">{v.replyExcerpt ?? v.filterFound ?? ''}</td>
+                        <td className="td text-xs text-text-muted">
+                          {v.replyExcerpt ?? v.filterFound ?? ''}
+                          {v.handledAt && <div className="mt-0.5">Handled by {v.handledBy} {fmt(v.handledAt)}: {v.handledNote}</div>}
+                          {!v.handledAt && (v.state === 'DENIED' || v.state === 'HIDDEN') && <div className="mt-0.5 font-semibold text-danger">Not yet handled</div>}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

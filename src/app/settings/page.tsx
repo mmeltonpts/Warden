@@ -4,7 +4,7 @@ import { revalidatePath } from 'next/cache';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings, getSettingsForDisplay, saveSettings, destructiveAllowed } from '@/lib/settings';
-import { SECTIONS, BLURB, fieldsIn, patchFromForm } from '@/lib/settings-form';
+import { SECTIONS, BLURB, fieldsIn, patchFromForm, applyImageFields } from '@/lib/settings-form';
 import { SettingsFields } from '@/components/SettingsFields';
 import { TestSoundButton } from '@/components/AlertSound';
 import { falconHealth } from '@/lib/crowdstrike';
@@ -16,7 +16,7 @@ export const dynamic = 'force-dynamic';
 export default async function SettingsPage({
   searchParams
 }: {
-  searchParams: Promise<{ tab?: string; saved?: string; test?: string }>;
+  searchParams: Promise<{ tab?: string; saved?: string; test?: string; logoerr?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
@@ -24,7 +24,7 @@ export default async function SettingsPage({
     return <div className="card text-sm">Settings require the ADMIN role.</div>;
   }
 
-  const { tab, saved, test } = await searchParams;
+  const { tab, saved, test, logoerr } = await searchParams;
   const active = tab && SECTIONS.includes(tab) ? tab : SECTIONS[0];
 
   const s = (await getSettingsForDisplay(prisma)) as unknown as Record<string, unknown>;
@@ -42,6 +42,12 @@ export default async function SettingsPage({
     const which = String(formData.get('__section') ?? '');
 
     const next = patchFromForm(which, formData);
+    try {
+      await applyImageFields(which, formData, next);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'upload failed';
+      redirect(`/settings?tab=${encodeURIComponent(which)}&logoerr=${encodeURIComponent(msg)}`);
+    }
     await saveSettings(prisma, next as never, u.email);
     redirect(`/settings?tab=${encodeURIComponent(which)}&saved=1`);
   }
@@ -61,15 +67,19 @@ export default async function SettingsPage({
       <div className="flex flex-wrap gap-1.5 text-xs">
         {SECTIONS.map((sec) => {
           const n = fieldsIn(sec).length;
+          const isActive = sec === active;
           return (
             <a
               key={sec}
               href={`/settings?tab=${encodeURIComponent(sec)}`}
-              className={`rounded border px-2.5 py-1 ${
-                sec === active ? 'bg-bg-elevated text-text-primary' : 'text-text-muted'
+              aria-current={isActive ? 'page' : undefined}
+              className={`rounded border px-2.5 py-1 font-medium transition-colors ${
+                isActive
+                  ? 'bg-bg-elevated text-text-primary border-[rgb(var(--accent))]'
+                  : 'bg-bg-surface text-text-muted hover:bg-bg-elevated hover:text-text-primary'
               }`}
             >
-              {sec} <span className="text-text-muted">({n})</span>
+              {sec} <span className={isActive ? 'text-text-muted' : 'opacity-70'}>({n})</span>
             </a>
           );
         })}
@@ -78,6 +88,12 @@ export default async function SettingsPage({
       {saved && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--success) / 0.4)' }}>
           Saved. Other tabs were not touched.
+        </div>
+      )}
+
+      {logoerr && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.4)' }}>
+          <strong className="text-danger">Logo not saved.</strong> {logoerr} Nothing else on this tab was changed either.
         </div>
       )}
 

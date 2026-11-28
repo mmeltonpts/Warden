@@ -19,21 +19,55 @@ import {
   type PersistItem
 } from '../src/lib/forwarding-watch';
 import { sendMail, forwardDigest } from '../src/lib/mailer';
+import { gamCompleted, isTransientGamError } from '../src/lib/gam';
 import { errText } from '../src/lib/errors';
 
 const prisma = new PrismaClient();
 
-function gam(gamPath: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    // stderr ignored (GAM writes a progress line per mailbox) — never left as an unread pipe.
-    const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    c.stdout.on('data', (d) => chunks.push(Buffer.from(d)));
-    c.on('error', reject);
-    c.on('close', (code) =>
-      code === 0 ? resolve(Buffer.concat(chunks).toString('utf8')) : reject(new Error(`gam ${args.join(' ')} exited ${code}`))
-    );
+/**
+ * One GAM pass. stderr is CAPTURED (not discarded) so completion and transient errors can be
+ * judged — GAM writes a progress line per mailbox there, and the 401/rate-limit text that
+ * decides a retry. Both streams are drained into buffers so neither pipe is ever left unread.
+ */
+function gamRaw(
+  gamPath: string,
+  args: string[],
+  timeoutMs = 1_800_000
+): Promise<{ out: string; stderr: string; code: number; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let out = '';
+    let err = '';
+    let timedOut = false;
+    const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const t = setTimeout(() => { timedOut = true; c.kill('SIGKILL'); }, timeoutMs);
+    c.stdout.on('data', (d) => (out += d));
+    c.stderr.on('data', (d) => (err += d));
+    c.on('error', () => { clearTimeout(t); resolve({ out, stderr: err, code: -1, timedOut }); });
+    c.on('close', (code) => { clearTimeout(t); resolve({ out, stderr: err, code: code ?? -1, timedOut }); });
   });
+}
+
+/**
+ * Run one pass, retrying a TRANSIENT failure (a momentary 401/Invalid Credentials or a rate
+ * limit — exactly what a long tenant-wide scan intermittently hit) before giving up. A pass that
+ * still did not complete THROWS, so a failed pass is never mistaken for "no forwarding found" —
+ * the empty-vs-failed trap this job exists to avoid.
+ */
+async function gam(gamPath: string, args: string[]): Promise<string> {
+  let r = await gamRaw(gamPath, args);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (gamCompleted(r.code, r.timedOut, r.stderr)) break;
+    if (r.timedOut || !isTransientGamError(r.stderr)) break;
+    const waitMs = attempt * 5000;
+    console.warn(`forwardwatch: transient GAM error on [${args.join(' ')}] (exit ${r.code}) — retry ${attempt}/2 after ${waitMs / 1000}s`);
+    await new Promise((res) => setTimeout(res, waitMs));
+    r = await gamRaw(gamPath, args);
+  }
+  if (!gamCompleted(r.code, r.timedOut, r.stderr)) {
+    const tail = r.stderr.trim().split('\n').slice(-1)[0]?.slice(0, 200) ?? '';
+    throw new Error(`gam ${args.join(' ')} ${r.timedOut ? 'timed out' : `exited ${r.code}`}: ${tail}`);
+  }
+  return r.out;
 }
 
 const keyOf = (i: { mailbox: string; kind: string; target: string }) => `${i.mailbox}\u0000${i.kind}\u0000${i.target}`;
@@ -49,19 +83,27 @@ export async function run() {
   const suffixes = domains.map((d) => `@${d}`);
   const inScope = (mb: string) => suffixes.some((sfx) => mb.endsWith(sfx));
 
-  // Three read-only passes over every mailbox. A non-zero exit THROWS, so a failed pass is
-  // never mistaken for "no forwarding found" (the empty-vs-failed trap).
-  const [fwdCsv, delCsv, forwardTxt] = await Promise.all([
-    gam(s.gamPath, ['all', 'users', 'print', 'forwardingaddresses']),
-    gam(s.gamPath, ['all', 'users', 'print', 'delegates']),
-    gam(s.gamPath, ['all', 'users', 'show', 'forward'])
-  ]);
-
-  const current: PersistItem[] = [
-    ...parseForwardingAddresses(fwdCsv, domains),
-    ...parseDelegates(delCsv, domains),
-    ...parseActiveForward(forwardTxt, domains)
-  ].filter((i) => inScope(i.mailbox));
+  // Three read-only passes over the configured domains. Use `domains_ns` (the domain,
+  // non-suspended) per domain — NOT `all users`. `all users` enumerates every account in the
+  // tenant (staff AND ~6,000 students, including suspended ones), then filtered to staff in
+  // code: a ~7,700-mailbox scan to read ~1,360, whose length made a mid-scan token refresh
+  // intermittently return `401: authError - Invalid Credentials` and abort the whole audit
+  // (observed failing daily). `domains_ns` is the same selector the report ingest uses, and it
+  // skips the suspended/Gmail-less accounts that error on a settings read.
+  const current: PersistItem[] = [];
+  for (const d of domains) {
+    const [fwdCsv, delCsv, forwardTxt] = await Promise.all([
+      gam(s.gamPath, ['domains_ns', d, 'print', 'forwardingaddresses']),
+      gam(s.gamPath, ['domains_ns', d, 'print', 'delegates']),
+      gam(s.gamPath, ['domains_ns', d, 'show', 'forward'])
+    ]);
+    current.push(
+      ...parseForwardingAddresses(fwdCsv, domains),
+      ...parseDelegates(delCsv, domains),
+      ...parseActiveForward(forwardTxt, domains)
+    );
+  }
+  const scoped = current.filter((i) => inScope(i.mailbox));
 
   // The known items for this scope, to tell NEW from still-present. The table only holds
   // mailboxes that have (or had) forwarding/delegates, so it stays small.
@@ -72,7 +114,7 @@ export async function run() {
   const newExternal: PersistItem[] = [];
   const now = new Date();
 
-  for (const it of current) {
+  for (const it of scoped) {
     currentKeys.add(keyOf(it));
     const reasons = JSON.stringify(itemReasons(it));
     const prev = knownByKey.get(keyOf(it));
@@ -121,8 +163,8 @@ export async function run() {
     if (res.status === 'error') console.error(`notification FAILED: ${res.error}`);
   }
 
-  const ext = current.filter((i) => i.external).length;
-  return `${current.length} items (${ext} external), ${newExternal.length} new external, ${goneIds.length} removed`;
+  const ext = scoped.filter((i) => i.external).length;
+  return `${scoped.length} items (${ext} external), ${newExternal.length} new external, ${goneIds.length} removed`;
 }
 
 // CLI entry point only. Importing this module (tick.ts does) must not run anything.

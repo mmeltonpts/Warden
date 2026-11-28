@@ -3,6 +3,7 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { AlertTriangle } from 'lucide-react';
+import { QueryBuilder } from './QueryBuilder';
 
 export const dynamic = 'force-dynamic';
 
@@ -66,17 +67,7 @@ export default async function ScopePage({
       )}
 
       <form action={createScope} className="card space-y-3">
-        <label className="block text-sm">
-          <span className="mb-1 block font-medium">Gmail query</span>
-          <textarea
-            name="query"
-            rows={3}
-            required
-            defaultValue={prefill ?? ''}
-            placeholder={'"Download Transcript Record PDF" in:anywhere newer_than:30d'}
-            className="w-full rounded border bg-bg-elevated px-3 py-2 text-sm mono"
-          />
-        </label>
+        <QueryBuilder prefill={prefill ?? ''} />
 
         <div className="flex items-end gap-4">
           <label className="text-sm">

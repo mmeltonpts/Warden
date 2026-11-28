@@ -770,6 +770,11 @@ model WardenSignInVerify {
   filterFound  String?
   closedAt     DateTime?
   notes        String?
+  /// A DENIED or HIDDEN verification is an open incident until a person records what they did.
+  /// Until then it is called out on every page; null here means nobody has acted on it yet.
+  handledAt    DateTime?
+  handledBy    String?
+  handledNote  String?
 
   @@index([state, sentAt])
   @@index([mailbox])
@@ -807,4 +812,48 @@ model WardenStudentVpnNotice {
   @@unique([student, signInTs])
   @@index([state, createdAt])
   @@index([adminEmail])
+}
+
+/// Cached result of the opt-in GitHub update check (src/lib/updates.ts). Singleton: one row,
+/// id = 1. The scheduler refreshes it; the /updates page and the layout banner read it. Holds
+/// only public release metadata — version, published date, the release notes — nothing from
+/// the district. `error` records why the last check could not reach GitHub, so an air-gapped
+/// box shows "last checked …, could not reach GitHub" rather than a silent nothing.
+model WardenUpdateStatus {
+  id            Int      @id @default(1)
+  current       String
+  latestVersion String?
+  latestTag     String?
+  latestName    String?
+  publishedAt   DateTime?
+  notes         String?
+  htmlUrl       String?
+  newer         Boolean  @default(false)
+  error         String?
+  checkedAt     DateTime @default(now())
+}
+
+/// A recommended gateway / mail-flow rule — e.g. a Google Admin content-compliance rule that
+/// quarantines a campaign the assistant identified (the pension-poach case: domain-blocking is
+/// futile against rotating senders, so a subject+external content rule is the real fix). Warden
+/// does NOT write Google Admin config; this is a tracked CATALOG of rules to apply there by hand,
+/// each with the exact spec, a rationale, and a status so you can see what has been applied.
+model WardenRule {
+  id          String    @id @default(cuid())
+  name        String
+  kind        String    @default("gateway")
+  description String?
+  /// The rule definition the operator applies in Google Admin (markdown / plain text).
+  spec        String
+  rationale   String?
+  /// Where it came from: 'assistant', 'campaign:<name>', or 'manual'.
+  source      String?
+  state       String    @default("PROPOSED") // PROPOSED | APPLIED | DISMISSED
+  createdBy   String?
+  createdAt   DateTime  @default(now())
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  notes       String?
+
+  @@index([state, createdAt])
 }

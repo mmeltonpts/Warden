@@ -35,10 +35,16 @@ export function middleware(req: NextRequest) {
   if (pathname.startsWith('/api/')) {
     return NextResponse.json({ error: 'unauthenticated' }, { status: 401 });
   }
-  const url = req.nextUrl.clone();
-  url.pathname = '/login';
-  url.search = '';
-  return NextResponse.redirect(url);
+  // Redirect to /login on the SAME host the browser actually used — your base URL — not the
+  // loopback address this server binds to. Edge middleware requires an absolute URL (a relative
+  // Location throws here), and `req.nextUrl` carries the bind host (localhost:3006), which is a
+  // dead end from any other machine. nginx forwards the real host as X-Forwarded-Host / Host
+  // ($http_host, port preserved), so we build the absolute URL from that. This can't read the
+  // consoleUrl setting (no database on the edge), but the forwarded host is that same address.
+  const fwdHost = req.headers.get('x-forwarded-host') ?? req.headers.get('host');
+  const proto = req.headers.get('x-forwarded-proto') ?? req.nextUrl.protocol.replace(':', '');
+  const loginUrl = fwdHost ? new URL('/login', `${proto}://${fwdHost}`) : new URL('/login', req.nextUrl.origin);
+  return NextResponse.redirect(loginUrl);
 }
 
 export const config = {

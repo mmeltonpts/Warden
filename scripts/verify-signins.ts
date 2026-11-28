@@ -17,14 +17,14 @@
  */
 import { PrismaClient } from '@prisma/client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
-import { sendMail, sendMessage, render } from '../src/lib/mailer';
+import { sendMail, sendMessage, render, getBrand, signInVerifiedClear, signInNeedsReview } from '../src/lib/mailer';
 import { errText } from '../src/lib/errors';
 import { lookupIp, netKey } from '../src/lib/rdap';
 import {
-  makeCode, qualifiesForVerify, parseReplyDecision, hiddenVerdict,
-  checkSchedule, nextCheckDue, pastLastCheck, renderVerifyEmail, codeFromSubject
+  makeCode, qualifiesForVerify, parseReplyDecision, hiddenVerdict, verifyVerdict,
+  checkSchedule, nextCheckDue, pastLastCheck, renderVerifyEmail, isPersonReply
 } from '../src/lib/verify';
-import { messageLabels, findReplies, suspiciousFilters } from '../src/lib/gam-mailbox';
+import { messageLabels, findReplies, suspiciousFilters, accountScan } from '../src/lib/gam-mailbox';
 import { fmtTs, setDefaultTz } from '../src/lib/time';
 
 const prisma = new PrismaClient();
@@ -44,6 +44,9 @@ async function main(): Promise<string> {
   let hidden = 0;
   let confirmed = 0;
   let expired = 0;
+  let alarmed = 0;
+  let cleared = 0;
+  let reviewed = 0;
 
   // ── SEND ────────────────────────────────────────────────────────────────────
   // minScore 0 means "track the risk flag threshold" (what the setting's help promises);
@@ -81,21 +84,36 @@ async function main(): Promise<string> {
     const info = f.ip ? await lookupIp(prisma, f.ip, { timeoutMs: 8000 }).catch(() => null) : null;
     const org = info?.org || info?.name || 'an unrecognised network';
     const code = makeCode();
-    const fromDomain = (s.mail.from.split('@')[1] || s.domains.staff).trim();
-    const rfcMessageId = `warden-${code.toLowerCase()}@${fromDomain}`;
+    // Build the Message-ID from the From address itself so it reads as this sender's own id
+    // (e.g. <signin-verify-sv-….@district>), never "<warden-….>". The verification email must
+    // carry no fixed, tool-identifying string: it has to look like an ordinary District
+    // Security notice, and a stable marker is exactly what an attacker on a compromised mailbox
+    // would filter on to make these silently disappear. (Parsing the address out also handles a
+    // `Name <addr>` From, which a bare split('@') did not.)
+    const fromAddr = (s.mail.from.match(/<([^>]+)>/)?.[1] ?? s.mail.from).trim();
+    const [fromLocalRaw, fromDomainRaw] = fromAddr.split('@');
+    const fromDomain = (fromDomainRaw || s.domains.staff).trim();
+    const idLocal = (fromLocalRaw || 'notify').replace(/[^A-Za-z0-9._-]/g, '') || 'notify';
+    const rfcMessageId = `${idLocal}-${code.toLowerCase()}@${fromDomain}`;
     const displayName = f.mailbox.split('@')[0].replace(/\./g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const when = fmtTs(f.ts);
     const where = `${org}${f.geo ? ` (${f.geo})` : ''}`;
 
     const email = renderVerifyEmail(
       { subject: cfg.subject, body: cfg.body },
-      { displayName, code, when, where, replyMailbox: cfg.replyMailbox, helpdesk: cfg.helpdesk }
+      {
+        displayName, code, when, where, replyMailbox: cfg.replyMailbox, helpdesk: cfg.helpdesk,
+        senderName: s.branding.senderName, orgName: s.branding.orgName
+      }
     );
 
     const res = await sendMail(s.mail, [f.mailbox], email.subject, email.text, {
       throttleKey: `sv-${code}`,
       messageId: rfcMessageId,
-      replyTo: cfg.replyMailbox
+      replyTo: cfg.replyMailbox,
+      // Staff-facing: drop the X-Warden-Notification header so the message carries no
+      // tool-identifying marker. See the `unbranded` note in src/lib/mailer.ts.
+      unbranded: true
     });
 
     await prisma.wardenSignInVerify.create({
@@ -131,13 +149,12 @@ async function main(): Promise<string> {
   const now = new Date();
 
   for (const v of open) {
-    if (!nextCheckDue(v.sentAt, schedule, v.lastCheckedAt, now)) {
-      if (pastLastCheck(v.sentAt, schedule, now)) {
-        await prisma.wardenSignInVerify.update({ where: { id: v.id }, data: { state: 'EXPIRED', closedAt: now } });
-        expired++;
-      }
-      continue;
-    }
+    const due = nextCheckDue(v.sentAt, schedule, v.lastCheckedAt, now);
+    const expiring = !due && pastLastCheck(v.sentAt, schedule, now);
+    // Nothing due and not yet past the last check: leave it SENT for a later run. When it is
+    // expiring, fall through so it resolves with a scan and an outcome email rather than being
+    // silently marked EXPIRED.
+    if (!due && !expiring) continue;
 
     const checks: Array<{ at: string; label: string; detail: string }> = (() => {
       try { return v.checks ? JSON.parse(v.checks) : []; } catch { return []; }
@@ -147,12 +164,15 @@ async function main(): Promise<string> {
     let decided: 'CONFIRMED_YES' | 'DENIED' | 'HIDDEN' | null = null;
     let replyExcerpt: string | null = v.replyExcerpt;
     let filterFound: string | null = v.filterFound;
+    let mailboxState: string | null = null;
 
     // 1. A reply from the person.
     try {
+      // Only the person's own reply counts. The reply mailbox also sends the verification, so
+      // the search finds Warden's sent copy as well — never read that as their answer.
+      const ownAddresses = [cfg.replyMailbox, s.mail.from.match(/<([^>]+)>/)?.[1] ?? s.mail.from];
       const replies = await findReplies(s.gamPath, cfg.replyMailbox, v.code);
-      const fromUser = replies.filter((r) => r.from.toLowerCase().includes(v.mailbox.toLowerCase()) || codeFromSubject(r.subject) === v.code);
-      const pick = (fromUser[0] ?? replies[0]);
+      const pick = replies.find((r) => isPersonReply(r.from, v.mailbox, ownAddresses));
       if (pick) {
         const decision = parseReplyDecision(pick.body);
         replyExcerpt = pick.body.replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -168,9 +188,10 @@ async function main(): Promise<string> {
     if (!decided && v.rfcMessageId) {
       try {
         const labels = await messageLabels(s.gamPath, v.mailbox, v.rfcMessageId);
-        const verdict = hiddenVerdict(labels);
-        addCheck('mailbox', verdict.detail);
-        if (verdict.hidden) decided = 'HIDDEN';
+        const mbVerdict = hiddenVerdict(labels);
+        mailboxState = mbVerdict.detail;
+        addCheck('mailbox', mbVerdict.detail);
+        if (mbVerdict.hidden) decided = 'HIDDEN';
       } catch (e) {
         addCheck('mailbox', `could not read the mailbox: ${errText(e)}`);
       }
@@ -188,7 +209,31 @@ async function main(): Promise<string> {
       addCheck('filter', `could not list filters: ${errText(e)}`);
     }
 
-    const closing = decided ?? (pastLastCheck(v.sentAt, schedule, now) ? 'EXPIRED' : null);
+    const closing = decided ?? ((expiring || pastLastCheck(v.sentAt, schedule, now)) ? 'EXPIRED' : null);
+
+    // At closing, scan the account for takeover persistence — forwarding, delegates and
+    // mail-capable OAuth grants. It is the receipts behind a clean all-clear, and the finding
+    // that turns a quiet no-reply into an alarm even when nobody answered the email.
+    let verdict: 'ALARM' | 'REVIEW' | 'CLEAR' | null = null;
+    let scanFindings: string[] = [];
+    let scanOk = true;
+    if (closing) {
+      if (cfg.scanAccount) {
+        try {
+          const scan = await accountScan(s.gamPath, v.mailbox);
+          scanOk = scan.ok;
+          scanFindings = scan.findings;
+          addCheck('scan', scan.findings.length
+            ? `account scan found: ${scan.findings.join('; ')}`
+            : scan.ok ? 'account scan clean — no forwarding, delegates or mail-capable grants' : 'account scan could not complete');
+        } catch (e) {
+          scanOk = false;
+          addCheck('scan', `account scan failed: ${errText(e)}`);
+        }
+      }
+      verdict = verifyVerdict({ decided, hideFilter: Boolean(filterFound), scanFindings: scanFindings.length, scanOk });
+    }
+
     await prisma.wardenSignInVerify.update({
       where: { id: v.id },
       data: {
@@ -205,27 +250,54 @@ async function main(): Promise<string> {
     else if (decided === 'CONFIRMED_YES') confirmed++;
     else if (closing === 'EXPIRED') expired++;
 
-    // Record the outcome of every verification that reached a conclusion this run.
-    if (closing) {
+    if (!closing) continue;
+    if (verdict === 'ALARM') alarmed++;
+    else if (verdict === 'REVIEW') reviewed++;
+    else if (verdict === 'CLEAR') cleared++;
+
+    const net = `${v.netOrg ?? '?'}${v.geo ? ` (${v.geo})` : ''}`;
+
+    // Record every verification that reached a conclusion this run, with its verdict.
+    {
       const last = checks[checks.length - 1];
       await prisma.wardenAudit.create({
         data: {
           operator: 'system:verify',
-          action: `signin_verify_${closing.toLowerCase()}`,
+          action: `signin_verify_${(verdict ?? closing).toLowerCase()}`,
           target: v.mailbox,
-          detail: `${v.netOrg ?? '?'}${v.geo ? ` (${v.geo})` : ''}; code ${v.code}${last ? `; ${last.label}: ${last.detail}` : ''}`
+          detail: `${net}; code ${v.code}; verdict ${verdict}${last ? `; ${last.label}: ${last.detail}` : ''}`
         }
       }).catch(() => undefined);
     }
 
-    // Alarm + escalate the linked flag for the decisive outcomes.
-    if (decided === 'DENIED' || decided === 'HIDDEN') {
+    // An all-clear closes its flag when auto-close is on. Only a still-NEW flag: one a person
+    // already picked up stays theirs.
+    if (verdict === 'CLEAR' && s.flagScan.autoCloseClean && v.riskFlagId) {
+      const r = await prisma.wardenRiskFlag.updateMany({
+        where: { id: v.riskFlagId, state: 'NEW' },
+        data: { state: 'BENIGN', reviewedBy: 'system:verify', reviewedAt: now }
+      }).catch(() => ({ count: 0 }));
+      if (r.count) {
+        await prisma.wardenAudit.create({
+          data: { operator: 'system:verify', action: 'flag_autoclose_clear', target: v.mailbox, detail: `flag ${v.riskFlagId} closed BENIGN — verification ${v.code} all-clear` }
+        }).catch(() => undefined);
+      }
+    }
+
+    const to = await notifyRecipients(prisma);
+
+    if (verdict === 'ALARM') {
+      // A denial, a hidden email, a hide-the-warnings filter, or persistence the scan found.
       if (v.riskFlagId) {
         await prisma.wardenRiskFlag.update({ where: { id: v.riskFlagId }, data: { state: 'INVESTIGATING' } }).catch(() => undefined);
       }
       const why = decided === 'DENIED'
         ? 'The person replied that this sign-in was NOT them.'
-        : (filterFound ? 'A mail filter that hides security mail was found on the account.' : 'The verification email was deleted or filtered out of the inbox within minutes — the fingerprint of an attacker rule.');
+        : filterFound
+          ? 'A mail filter that hides security mail was found on the account.'
+          : scanFindings.length
+            ? `The account scan found takeover persistence: ${scanFindings.join('; ')}.`
+            : 'The verification email was deleted or filtered out of the inbox within minutes — the fingerprint of an attacker rule.';
       const msg = render({
         title: `Account takeover likely: ${v.mailbox}`,
         lede: why,
@@ -233,12 +305,13 @@ async function main(): Promise<string> {
           { rows: [
             ['Mailbox', v.mailbox],
             ['Sign-in', fmtTs(v.signInTs)],
-            ['Network', `${v.netOrg ?? '?'}${v.geo ? ` (${v.geo})` : ''}`],
-            ['Verification', decided]
+            ['Network', net],
+            ['Verification', decided ?? 'scan finding']
           ] },
+          ...(scanFindings.length ? [{ heading: 'Account scan found', items: scanFindings.map((f) => ({ title: f, severity: 'critical' as const })) }] : []),
           { heading: 'What to do now', items: [
             { title: 'Reset the password and revoke sessions', severity: 'critical' },
-            { title: 'Run an account check (filters, forwarding, delegates)', severity: 'high' },
+            { title: 'Run a full account check (filters, forwarding, delegates, OAuth grants)', severity: 'high' },
             { title: 'Check what the account sent or did since the sign-in', severity: 'high' }
           ] },
           ...(replyExcerpt ? [{ heading: 'Their reply', lines: [replyExcerpt] }] : [])
@@ -246,13 +319,26 @@ async function main(): Promise<string> {
         cta: { label: 'Open sign-in risk', href: `${s.consoleUrl}/risk` },
         baseUrl: s.consoleUrl
       });
-      const to = await notifyRecipients(prisma);
-      await sendMessage(s.mail, to, { subject: `[Warden] Account takeover likely — ${v.mailbox}`, ...msg }, { throttleKey: `sv-alarm-${v.id}` })
+      await sendMessage(s.mail, to, { subject: `${getBrand().productName}: account takeover likely — ${v.mailbox}`, ...msg }, { throttleKey: `sv-alarm-${v.id}` })
         .catch((e) => console.error('verify alarm mail failed:', errText(e)));
+    } else if (verdict === 'CLEAR' && cfg.notifyOnClear) {
+      const replyLine = decided === 'CONFIRMED_YES'
+        ? 'Reply: the person confirmed it was them.'
+        : 'Reply: none received, but nothing suspicious was found.';
+      const emailState = mailboxState ?? (decided === 'CONFIRMED_YES' ? 'confirmed by the reply' : 'left in the inbox');
+      const scanLine = !cfg.scanAccount ? 'not run (scanning is off)' : scanOk ? 'clean — no forwarding, delegates or mail-capable grants' : 'could not complete';
+      const msg = signInVerifiedClear({ mailbox: v.mailbox, signInTs: fmtTs(v.signInTs), network: net, replyLine, emailState, scanLine }, s.consoleUrl);
+      await sendMessage(s.mail, to, msg, { throttleKey: `sv-clear-${v.id}` })
+        .catch((e) => console.error('verify all-clear mail failed:', errText(e)));
+    } else if (verdict === 'REVIEW' && cfg.notifyOnReview) {
+      const reason = 'Nobody confirmed this sign-in and the account scan could not complete, so it could not be cleared automatically.';
+      const msg = signInNeedsReview({ mailbox: v.mailbox, signInTs: fmtTs(v.signInTs), network: net, reason, replyExcerpt }, s.consoleUrl);
+      await sendMessage(s.mail, to, msg, { throttleKey: `sv-review-${v.id}` })
+        .catch((e) => console.error('verify needs-review mail failed:', errText(e)));
     }
   }
 
-  return `sent ${sent}, confirmed ${confirmed}, DENIED ${denied}, HIDDEN ${hidden}, expired ${expired}`;
+  return `sent ${sent}; resolved: clear ${cleared}, review ${reviewed}, alarm ${alarmed} (yes ${confirmed}, no ${denied}, hidden ${hidden}, expired ${expired})`;
 }
 
 if (require.main === module) {

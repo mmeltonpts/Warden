@@ -29,10 +29,11 @@ import { shouldAlertQuiet } from '../src/lib/reports';
 import { errText } from '../src/lib/errors';
 import { isSetupComplete } from '../src/lib/setup';
 import { setDefaultTz } from '../src/lib/time';
+import { claimSchedule } from '../src/lib/schedule-lock';
 
 const prisma = new PrismaClient();
 
-type JobKey = 'alerts' | 'reports' | 'loginscan' | 'knowbe4' | 'feeds' | 'hunt' | 'quarantine' | 'falcon' | 'verify' | 'studentvpn' | 'oauthgrants' | 'forwardwatch' | 'exfil' | 'prunepii';
+type JobKey = 'alerts' | 'reports' | 'loginscan' | 'flagscan' | 'knowbe4' | 'feeds' | 'hunt' | 'quarantine' | 'falcon' | 'verify' | 'studentvpn' | 'oauthgrants' | 'forwardwatch' | 'exfil' | 'prunepii' | 'updatecheck';
 
 const FORCE = process.argv.includes('--force');
 const ONLY = (() => {
@@ -40,30 +41,15 @@ const ONLY = (() => {
   return i >= 0 ? (process.argv[i + 1] as JobKey | undefined) : undefined;
 })();
 
-function minutesSince(d: Date | null | undefined): number {
-  return d ? (Date.now() - d.getTime()) / 60_000 : Number.POSITIVE_INFINITY;
-}
-
-/** Claim the lock, or report why we are not running. */
+/**
+ * Claim the lock, or report why we are not running. One conditional write — see
+ * src/lib/schedule-lock.ts: the read-then-upsert this replaced let two overlapping ticks (the
+ * timer firing while an operator runs `--force` by hand) both start the same GAM walk.
+ */
 async function claim(key: JobKey, everyMinutes: number, stuckAfter: number) {
-  const st = await prisma.wardenScheduleState.findUnique({ where: { key } });
-
-  if (st?.running) {
-    if (minutesSince(st.startedAt) < stuckAfter) return { ok: false as const, why: 'already running' };
-    console.warn(`  ${key}: breaking a stuck lock (started ${st.startedAt?.toISOString()})`);
-  }
-
-  if (!FORCE && st && minutesSince(st.lastRunAt) < everyMinutes) {
-    const wait = Math.ceil(everyMinutes - minutesSince(st.lastRunAt));
-    return { ok: false as const, why: `not due for ${wait}m` };
-  }
-
-  await prisma.wardenScheduleState.upsert({
-    where: { key },
-    create: { key, running: true, startedAt: new Date() },
-    update: { running: true, startedAt: new Date() }
-  });
-  return { ok: true as const };
+  const c = await claimSchedule(prisma, key, everyMinutes, stuckAfter, { force: FORCE });
+  if (c.ok && c.brokeStuckLock) console.warn(`  ${key}: broke a stuck lock older than ${stuckAfter}m`);
+  return c;
 }
 
 async function release(key: JobKey, ok: boolean, detail: string) {
@@ -96,6 +82,8 @@ async function main() {
     { key: 'alerts', every: sch.alertsMinutes, run: runAlerts },
     { key: 'reports', every: sch.reportsMinutes, run: runReports },
     { key: 'loginscan', every: sch.loginScanMinutes, run: runLoginScan },
+    // Scan NEW flags for takeover persistence. Gated on its own setting; disabled => interval 0.
+    { key: 'flagscan', every: s.flagScan.enabled ? (sch.flagScanMinutes ?? 10) : 0, run: runFlagScan },
     { key: 'knowbe4', every: sch.knowbe4Minutes, run: runKnowBe4 },
     { key: 'feeds', every: sch.feedsMinutes, run: runFeeds },
     // Hunt AFTER feeds, so a freshly-pulled indicator is matched on the same tick rather
@@ -108,7 +96,10 @@ async function main() {
     { key: 'oauthgrants', every: sch.oauthGrantsMinutes ?? 0, run: runOAuthGrants },
     { key: 'forwardwatch', every: sch.forwardWatchMinutes ?? 0, run: runForwardWatch },
     { key: 'exfil', every: sch.exfilWatchMinutes ?? 0, run: runExfil },
-    { key: 'prunepii', every: sch.retentionMinutes ?? 1440, run: runPrunePii }
+    { key: 'prunepii', every: sch.retentionMinutes ?? 1440, run: runPrunePii },
+    // Opt-in GitHub release check. Does nothing unless updates.checkEnabled is on; one cheap
+    // outbound call a day. Last in the list so a slow or blocked GitHub never delays real work.
+    { key: 'updatecheck', every: s.updates.checkEnabled ? (sch.updateCheckMinutes ?? 0) : 0, run: runUpdateCheck }
   ];
 
   for (const j of jobs) {
@@ -280,6 +271,11 @@ async function runLoginScan(): Promise<string> {
   return summarise(await run());
 }
 
+async function runFlagScan(): Promise<string> {
+  const { run } = await import('./scan-flags');
+  return summarise(await run());
+}
+
 async function runFeeds(): Promise<string> {
   const { run } = await import('./sync-feeds');
   return summarise(await run());
@@ -334,6 +330,16 @@ async function runPrunePii(): Promise<string> {
   const { prunePii, pruneSummary } = await import('../src/lib/retention');
   const s = await getSettings(prisma);
   return pruneSummary(await prunePii(prisma, s.retention));
+}
+
+async function runUpdateCheck(): Promise<string> {
+  const { refreshUpdateStatus } = await import('../src/lib/update-status');
+  const r = await refreshUpdateStatus(prisma);
+  if (!r) return 'update check disabled';
+  if (r.error) return `checked, could not reach GitHub: ${r.error}`;
+  return r.newer
+    ? `update available: ${r.latest?.version} (running ${r.current})`
+    : `up to date (${r.current})`;
 }
 
 main()

@@ -22,8 +22,8 @@
  * ALGO_ALLOW_REAL_DEVICES. A dev box must not be one typo away from a district-wide
  * mail deletion.
  */
-import { spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createWriteStream, type WriteStream } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -191,6 +191,25 @@ export function gamCompleted(exitCode: number, timedOut: boolean, stderr: string
   return exitCode === GAM_NO_ENTITIES_FOUND && reachedEnd(stderr);
 }
 
+/**
+ * Does a FAILED GAM run look transient — worth one brief retry rather than a recorded failure?
+ *
+ * The report ingest saw a single `401: authError - Invalid Credentials` on one 30-minute cycle
+ * and recovered on the next: a momentary token/endpoint hiccup during a full-domain DWD scan, not
+ * an outage. Those, plus Google's rate-limit and 5xx backend blips, are worth a short retry before
+ * failing loudly. A clean run never reaches here (check gamCompleted first), and a DETERMINISTIC
+ * failure — a bad query, a syntax error, exit 2 — is deliberately NOT matched: retrying it only
+ * delays the loud failure the operator needs to see. A timeout is not transient either; it is
+ * expensive and will almost certainly time out again, so the caller excludes it.
+ */
+export function isTransientGamError(stderr: string): boolean {
+  const s = (stderr || '').toLowerCase();
+  return (
+    /\b401\b|invalid credentials|authentication failed|token (?:has been )?expired|expired or revoked|invalid_grant/.test(s) ||
+    /\b(429|500|502|503)\b|rate.?limit|ratelimitexceeded|userratelimitexceeded|backend ?error|internal (?:error|failure)|service unavailable|try again later|temporarily unavailable/.test(s)
+  );
+}
+
 async function run(
   settings: GamSettings,
   args: string[],
@@ -202,30 +221,82 @@ async function run(
   const logPath = path.join(LOG_DIR, `${jobId}.${ext}`);
   const errPath = path.join(LOG_DIR, `${jobId}.log`);
 
+  const { exitCode, timedOut } = await captureToFiles(
+    settings.gamPath, args, logPath, errPath, settings.scanTimeoutSeconds * 1000
+  );
+  // A stderr that cannot be read is a failed read, not an empty one: let it throw into ERROR.
+  const stderr = await readFile(errPath, 'utf8');
+  return { exitCode, logPath, timedOut, completed: gamCompleted(exitCode, timedOut, stderr) };
+}
+
+/** Resolve once a write stream has flushed everything to disk — or has been destroyed by an error. */
+function flushed(ws: WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (ws.writableFinished || ws.destroyed) return resolve();
+    ws.once('finish', () => resolve());
+    ws.once('close', () => resolve());
+  });
+}
+
+/**
+ * Spawn a program with stdout and stderr captured to two files, and resolve only once BOTH
+ * files are completely on disk.
+ *
+ * The child's `close` event means its pipes closed, not that the write streams have flushed
+ * their last buffered chunk. The stderr stream was already awaited here, because the N/N
+ * end-of-run check reads its final line; stdout was not. So a verify could open its CSV a few
+ * milliseconds before the tail was written and parse fewer rows than GAM printed — zero, if the
+ * only survivors were in that tail — and report "Verified clean". Same bug, other stream.
+ *
+ * A stream error (ENOSPC, EACCES) rejects, so it reaches the job as ERROR; it is never a
+ * silently shorter file, and never an unhandled 'error' event that takes the process down.
+ */
+export function captureToFiles(
+  bin: string,
+  args: string[],
+  outPath: string,
+  errPath: string,
+  timeoutMs: number
+): Promise<{ exitCode: number; timedOut: boolean }> {
   return new Promise((resolve, reject) => {
-    const out = createWriteStream(logPath);
+    const out = createWriteStream(outPath);
     const err = createWriteStream(errPath);
-    const child = spawn(settings.gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout.pipe(out);
-    child.stderr.pipe(err);
+    let streamError: Error | null = null;
+    out.on('error', (e) => { streamError ??= e; });
+    err.on('error', (e) => { streamError ??= e; });
+
+    let child: ChildProcess;
+    try {
+      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      out.destroy();
+      err.destroy();
+      return reject(e);
+    }
+    child.stdout!.pipe(out);
+    child.stderr!.pipe(err);
 
     let timedOut = false;
+    let settled = false;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, settings.scanTimeoutSeconds * 1000);
+    }, timeoutMs);
 
     child.on('error', (e) => {
       clearTimeout(timer);
-      reject(e);
+      out.destroy();
+      err.destroy();
+      if (!settled) { settled = true; reject(e); }
     });
-    child.on('close', async (code) => {
+    child.on('close', (code) => {
       clearTimeout(timer);
-      const exitCode = code ?? -1;
-      // Wait for the stderr stream to flush before reading it for the end-of-run check.
-      await new Promise<void>((r) => (err.writableFinished ? r() : err.on('finish', () => r())));
-      const stderr = await readFile(errPath, 'utf8').catch(() => '');
-      resolve({ exitCode, logPath, timedOut, completed: gamCompleted(exitCode, timedOut, stderr) });
+      void Promise.all([flushed(out), flushed(err)]).then(() => {
+        if (settled) return;
+        settled = true;
+        if (streamError) reject(streamError);
+        else resolve({ exitCode: code ?? -1, timedOut });
+      });
     });
   });
 }
@@ -401,6 +472,35 @@ export function sweptMailboxes(stdout: string): string[] {
 }
 
 /**
+ * How many messages the sweep trashed in each mailbox, read from GAM's own output — for the
+ * per-user swept-mail notice, so it can say "a message" vs "3 messages". A mailbox that GAM
+ * reported as swept but without a parseable count is omitted here; the caller defaults it to 1.
+ */
+export function sweptMailboxCounts(stdout: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const l of stdout.split('\n')) {
+    if (!l.startsWith('User:') || l.includes('No Messages matched')) continue;
+    const mb = l.match(/^User:\s*([^\s,]+@[^\s,]+)/)?.[1]?.toLowerCase();
+    const n = l.match(/Trash (\d+) Message/)?.[1];
+    if (mb && n) out.set(mb, (out.get(mb) ?? 0) + Number(n));
+  }
+  return out;
+}
+
+/** One GAM call with stdout and stderr captured as text — both drained, never an unread pipe. */
+function gamText(settings: GamSettings, args: string[]): Promise<{ out: string; code: number }> {
+  return new Promise((resolve) => {
+    let o = '';
+    const c = spawn(settings.gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    c.stdout.on('data', (d) => (o += d));
+    c.stderr.on('data', (d) => (o += d));
+    const t = setTimeout(() => c.kill('SIGKILL'), settings.scanTimeoutSeconds * 1000);
+    c.on('error', () => { clearTimeout(t); resolve({ out: o, code: -1 }); });
+    c.on('close', (code) => { clearTimeout(t); resolve({ out: o, code: code ?? -1 }); });
+  });
+}
+
+/**
  * Put a visible warning label on what a sweep just trashed.
  *
  * Gmail messages are immutable — no API, GAM included, can change a delivered message's
@@ -426,16 +526,7 @@ export async function labelSwept(
   if (!label || !mailboxes.length) return { ok: true, labelled: 0, detail: 'skipped' };
   assertGamPath(settings.gamPath);
 
-  const gam = (args: string[]) =>
-    new Promise<{ out: string; code: number }>((resolve) => {
-      let o = '';
-      const c = spawn(settings.gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      c.stdout.on('data', (d) => (o += d));
-      c.stderr.on('data', (d) => (o += d)); // drained, never left as an unread pipe
-      const t = setTimeout(() => c.kill('SIGKILL'), settings.scanTimeoutSeconds * 1000);
-      c.on('error', () => { clearTimeout(t); resolve({ out: o, code: -1 }); });
-      c.on('close', (code) => { clearTimeout(t); resolve({ out: o, code: code ?? -1 }); });
-    });
+  const gam = (args: string[]) => gamText(settings, args);
 
   // The same set the sweep acted on, restricted to Trash.
   const q = `${query} ${protectiveSuffix(settings)} in:trash`.replace(/\s+/g, ' ').trim();
@@ -505,7 +596,14 @@ export interface TrashItem { mailbox: string; id: string; }
 export async function runTrashSelected(
   settings: GamSettings & { sweepWarningLabel?: string },
   items: TrashItem[]
-): Promise<{ requested: number; trashed: number; mailboxes: number; failures: string[] }> {
+): Promise<{
+  requested: number;
+  trashed: number;
+  mailboxes: number;
+  failures: string[];
+  /** The ids GAM reported trashed, per mailbox — the set `verifyTrashedIds` reads back. */
+  trashedByBox: Map<string, string[]>;
+}> {
   if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') throw new DestructiveDisabledError();
   assertGamPath(settings.gamPath);
 
@@ -520,20 +618,12 @@ export async function runTrashSelected(
   }
 
   const label = (settings.sweepWarningLabel ?? '').trim();
-  const gam = (args: string[]) =>
-    new Promise<{ out: string; code: number }>((resolve) => {
-      let o = '';
-      const c = spawn(settings.gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      c.stdout.on('data', (d) => (o += d));
-      c.stderr.on('data', (d) => (o += d)); // drained, never left as an unread pipe
-      const t = setTimeout(() => c.kill('SIGKILL'), settings.scanTimeoutSeconds * 1000);
-      c.on('error', () => { clearTimeout(t); resolve({ out: o, code: -1 }); });
-      c.on('close', (code) => { clearTimeout(t); resolve({ out: o, code: code ?? -1 }); });
-    });
+  const gam = (args: string[]) => gamText(settings, args);
 
   let requested = 0;
   let trashed = 0;
   const failures: string[] = [];
+  const trashedByBox = new Map<string, string[]>();
 
   for (const [mb, ids] of byBox) {
     requested += ids.length;
@@ -551,11 +641,79 @@ export async function runTrashSelected(
     // Only a clean exit 0 means every named message was trashed. GAM returns 50 when any id
     // did not exist (e.g. already gone) — a partial that must be surfaced, never counted as
     // done, so silence here always means "removed", not "could not".
-    if (r.code === 0) trashed += ids.length;
+    if (r.code === 0) { trashed += ids.length; trashedByBox.set(mb, ids); }
     else failures.push(`${mb}: GAM exit ${r.code}${/Does not exist/i.test(r.out) ? ' (a message no longer existed)' : ''}`);
   }
 
-  return { requested, trashed, mailboxes: byBox.size, failures };
+  return { requested, trashed, mailboxes: byBox.size, failures, trashedByBox };
+}
+
+/**
+ * Read named messages back, with their labels. Verified against GAM 7.48 on the live box on
+ * 2026-10-14: `print messages ids <list> showlabels` is accepted and prints the CSV header
+ * `User,threadId,id,…,LabelsCount,Labels`, with Labels as space-separated names (`TRASH
+ * CATEGORY_UPDATES`). The From/Subject header list keeps the output small.
+ */
+export function verifyIdsArgs(mailbox: string, ids: string[]): string[] | null {
+  const m = String(mailbox ?? '').trim().toLowerCase();
+  const clean = cleanIds(ids);
+  if (!MAILBOX_RE.test(m) || !clean.length) return null;
+  return ['user', m, 'print', 'messages', 'ids', clean.join(','), 'headers', 'From,Subject', 'showlabels'];
+}
+
+/** `print messages … showlabels` output → id → label tokens. Tolerates stderr mixed in. */
+export function parseIdLabels(out: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const lines = out.split(/\r?\n/).filter((l) => l.trim());
+  const hi = lines.findIndex((l) => /^User,/.test(l));
+  if (hi < 0) return map;
+  const header = splitCsvLine(lines[hi]).map((h) => h.trim());
+  const idIdx = header.indexOf('id');
+  const labIdx = header.indexOf('Labels');
+  if (idIdx < 0 || labIdx < 0) return map;
+  for (const l of lines.slice(hi + 1)) {
+    const c = splitCsvLine(l);
+    const id = (c[idIdx] ?? '').trim();
+    if (!id) continue;
+    map.set(id, (c[labIdx] ?? '').split(/\s+/).filter(Boolean));
+  }
+  return map;
+}
+
+/**
+ * Confirm, by id, that what GAM said it trashed is in Trash.
+ *
+ * A query sweep gets a VERIFY job because `trash messages query` can under-delete and miss
+ * copies outside the Inbox. Named ids have neither problem — but "GAM exited 0" is still GAM
+ * reporting that an action worked, and the founding incident of this codebase is that such a
+ * report is not evidence. So each id is read back and must carry TRASH. A row without it is a
+ * SURVIVOR. An id with no row, or a mailbox whose read-back failed, is UNVERIFIED — reported as
+ * such, never folded into the success count.
+ */
+export async function verifyTrashedIds(
+  settings: GamSettings,
+  byBox: Map<string, string[]>
+): Promise<{ checked: number; survivors: string[]; unverified: string[] }> {
+  let checked = 0;
+  const survivors: string[] = [];
+  const unverified: string[] = [];
+  if (byBox.size === 0) return { checked, survivors, unverified };
+  assertGamPath(settings.gamPath);
+
+  for (const [mb, ids] of byBox) {
+    const args = verifyIdsArgs(mb, ids);
+    if (!args) { unverified.push(`${mb}: no valid ids`); continue; }
+    const r = await gamText(settings, args);
+    const labels = parseIdLabels(r.out);
+    if (labels.size === 0 && r.code !== 0 && r.code !== 60) { unverified.push(`${mb}: GAM exit ${r.code}`); continue; }
+    for (const id of cleanIds(ids)) {
+      const l = labels.get(id);
+      if (!l) unverified.push(`${mb}:${id}`);
+      else if (!l.includes('TRASH')) survivors.push(`${mb}:${id}`);
+      else checked++;
+    }
+  }
+  return { checked, survivors, unverified };
 }
 
 /**
@@ -575,6 +733,14 @@ export interface OAuthApp {
   name: string;
   scopes: string[];
   mailAccess: boolean;
+  /** On your OAuth-grant allow-list (by client ID or name) — so a mail scope here is expected. */
+  allowed?: boolean;
+}
+
+/** The OAuth-grant allow-list, as parseAccountCheck consumes it. */
+export interface GrantAllowList {
+  clientIds: Set<string>;
+  namePatterns: string[];
 }
 export interface AccountMechanism {
   name: string;
@@ -631,7 +797,7 @@ export function parseOAuthApps(body: string): OAuthApp[] {
   return apps;
 }
 
-export function parseAccountCheck(blob: string): AccountCheckReport {
+export function parseAccountCheck(blob: string, allow?: GrantAllowList): AccountCheckReport {
   const mechanisms: AccountMechanism[] = [];
   const mech = (name: string, blockName: string, present: (b: string) => { review: boolean; summary: string; detail: string[] }) => {
     const b = blockOf(blob, blockName);
@@ -675,15 +841,27 @@ export function parseAccountCheck(blob: string): AccountCheckReport {
   if (!tb || tb.timedOut || (tb.exit !== 0 && tb.exit !== 60)) {
     mechanisms.push({ name: 'Connected apps (OAuth)', status: 'failed', summary: 'did not complete', detail: [] });
   } else {
-    apps = parseOAuthApps(tb.body);
-    const mail = apps.filter((a) => a.mailAccess);
+    // An app is allowed if its client ID is pinned, or its name matches an allow-pattern (iOS,
+    // Apple Mail, Outlook…). A mail scope on an allow-listed app is EXPECTED — a native mail
+    // client legitimately holds one — so it does not count toward "review". Only mail-capable
+    // apps that are NOT allow-listed are worth a human glance.
+    const nameAllowed = (name: string) =>
+      !!allow && allow.namePatterns.some((pat) => pat && name.toLowerCase().includes(pat.toLowerCase()));
+    apps = parseOAuthApps(tb.body).map((a) => ({
+      ...a,
+      allowed: !!allow && ((!!a.clientId && allow.clientIds.has(a.clientId)) || nameAllowed(a.name))
+    }));
+    const mailUnallowed = apps.filter((a) => a.mailAccess && !a.allowed);
+    const mailAllowed = apps.filter((a) => a.mailAccess && a.allowed);
     mechanisms.push({
       name: 'Connected apps (OAuth)',
-      status: mail.length ? 'review' : 'clean',
-      summary: mail.length
-        ? `${mail.length} of ${apps.length} app${apps.length === 1 ? '' : 's'} can read or change mail — confirm you recognise them`
-        : `${apps.length} app${apps.length === 1 ? '' : 's'}, none with mail access`,
-      detail: mail.map((a) => `${a.name} — ${a.scopes.filter((s) => MAIL_SCOPE.test(s)).join(', ')}`)
+      status: mailUnallowed.length ? 'review' : 'clean',
+      summary: mailUnallowed.length
+        ? `${mailUnallowed.length} of ${apps.length} app${apps.length === 1 ? '' : 's'} can read or change mail and are NOT allow-listed — confirm you recognise them${mailAllowed.length ? ` (${mailAllowed.length} allow-listed)` : ''}`
+        : mailAllowed.length
+          ? `${apps.length} app${apps.length === 1 ? '' : 's'}; ${mailAllowed.length} with mail access, all allow-listed`
+          : `${apps.length} app${apps.length === 1 ? '' : 's'}, none with mail access`,
+      detail: mailUnallowed.map((a) => `${a.name} — ${a.scopes.filter((x) => MAIL_SCOPE.test(x)).join(', ')}`)
     });
   }
 

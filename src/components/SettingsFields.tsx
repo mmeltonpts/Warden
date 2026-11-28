@@ -14,7 +14,27 @@ export function SettingsFields({ section, values }: { section: string; values: R
                 {f.label}
                 {isRequired(f) && <span className="ml-1 text-xs text-text-muted">(required)</span>}
               </span>
-              {f.type === 'boolean' ? (
+              {f.type === 'image' ? (
+                <span className="block space-y-2">
+                  {typeof val === 'string' && val.startsWith('data:') ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={val} alt="Current logo" className="max-h-12 rounded border bg-white p-1" />
+                  ) : (
+                    <span className="block text-xs text-text-muted">No logo set — the product name is shown as text.</span>
+                  )}
+                  <input
+                    name={f.key}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    className="block w-full text-sm file:mr-3 file:rounded file:border file:bg-bg-elevated file:px-3 file:py-1 file:text-sm"
+                  />
+                  {typeof val === 'string' && val.startsWith('data:') && (
+                    <span className="flex items-center gap-2 text-xs text-text-muted">
+                      <input name={`${f.key}__remove`} type="checkbox" className="h-4 w-4" /> remove the current logo
+                    </span>
+                  )}
+                </span>
+              ) : f.type === 'boolean' ? (
                 <span className="flex items-center gap-2">
                   <input name={f.key} type="checkbox" defaultChecked={Boolean(val)} className="h-4 w-4" />
                   <span className="text-xs text-text-muted">enabled</span>

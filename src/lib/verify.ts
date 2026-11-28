@@ -43,15 +43,55 @@ export function qualifiesForVerify(
  * because a denial is the safety-critical answer.
  */
 export function parseReplyDecision(body: string | null | undefined): 'yes' | 'no' | null {
-  // Only the new text, above the quoted original, carries the answer.
-  const top = String(body ?? '')
-    .split(/^\s*(?:on .*wrote:|-{2,} ?original message|_{5,}|from:\s)/im)[0]
-    .toLowerCase();
+  const top = replyTopText(body).toLowerCase();
   const no = /\b(no|not me|wasn'?t me|was not me|didn'?t|did not|nope|never)\b/.test(top);
   const yes = /\b(yes|yep|yeah|that was me|it was me|me|confirm|correct|mine)\b/.test(top);
   if (no) return 'no';
   if (yes) return 'yes';
   return null;
+}
+
+/**
+ * Only the new text of a reply — everything above the quoted original. The original email is
+ * full of words like "NOT" and "didn't", so any of it leaking through reads as a denial.
+ *
+ * Cut at the EARLIEST quote marker found anywhere, not only at a line start: Gmail wraps its
+ * "On Wed, Oct 21, 2026 at 11:52 AM Name <addr> wrote:" header across lines, and some bodies
+ * arrive flattened onto one line, so a line-anchored "on …wrote:" missed both and a plain
+ * "YES" reply was read as NO (seen live, Oct 2026).
+ */
+export function replyTopText(body: string | null | undefined): string {
+  const text = String(body ?? '');
+  const markers: RegExp[] = [
+    // Gmail / Apple / Outlook-web attribution: "On Wed, Oct 21, 2026 at …", "On 10/21/2026 …",
+    // "On Oct 21, 2026, …".
+    // Needs a date after the weekday, so "No, I wasn't out on Monday" keeps its words.
+    /\bon (?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,? (?:[a-z]{3,9} )?\d{1,2}\b/i,
+    /\bon \d{1,2}\/\d{1,2}\/\d{2,4}\b/i,
+    /\bon (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2},? \d{4}/i,
+    /^\s*>/m, // quoted lines
+    /-{2,} ?original message/i,
+    /^\s*_{5,}/m,
+    /^\s*from:\s/im
+  ];
+  let cut = text.length;
+  for (const re of markers) {
+    const m = re.exec(text);
+    if (m && m.index < cut) cut = m.index;
+  }
+  return text.slice(0, cut);
+}
+
+/**
+ * Is this message a person's reply to a verification, rather than Warden's own email? The reply
+ * mailbox is also the sender, so a search for the code finds the sent copy too — and it quotes
+ * "if this was NOT you", which once read as a denial for nine people. Only a message from the
+ * person counts; one from any of our own addresses never does.
+ */
+export function isPersonReply(from: string, person: string, ownAddresses: string[]): boolean {
+  const f = from.toLowerCase();
+  if (ownAddresses.some((a) => a && f.includes(a.toLowerCase()))) return false;
+  return f.includes(person.toLowerCase());
 }
 
 /**
@@ -69,6 +109,35 @@ export function hiddenVerdict(labels: string[] | null): { hidden: boolean; detai
   if (set.has('SPAM')) return { hidden: true, detail: 'the email was moved to Spam' };
   if (!set.has('INBOX')) return { hidden: true, detail: 'the email was archived out of the inbox' };
   return { hidden: false, detail: set.has('UNREAD') ? 'still in the inbox, unread' : 'still in the inbox, read' };
+}
+
+export type VerifyVerdict = 'ALARM' | 'REVIEW' | 'CLEAR';
+
+/**
+ * The resolved verdict for a verification, from every signal gathered during the watch:
+ *
+ *   ALARM  — a NO reply, the email hidden/deleted, a filter that hides security mail, or the
+ *            account scan found takeover persistence (forwarding, delegates, mail-capable
+ *            OAuth grants). The loud case: treat as a likely takeover.
+ *   CLEAR  — the person confirmed it was them, OR nobody answered but the account scan came
+ *            back clean and the email was left in the inbox. The all-clear, with receipts.
+ *   REVIEW — nobody confirmed and the scan could not complete, so "clean" cannot be claimed.
+ *            An inconclusive result must not pass for an all-clear (CLAUDE.md's rule for the
+ *            mailer applies here too), so it is surfaced for a human rather than swallowed.
+ *
+ * A YES reply is a strong clean signal in its own right, so it clears even when the scan
+ * could not run — the scan is corroboration, not a precondition for a person's own answer.
+ */
+export function verifyVerdict(i: {
+  decided: 'CONFIRMED_YES' | 'DENIED' | 'HIDDEN' | null;
+  hideFilter: boolean;
+  scanFindings: number;
+  scanOk: boolean;
+}): VerifyVerdict {
+  if (i.decided === 'DENIED' || i.decided === 'HIDDEN' || i.hideFilter || i.scanFindings > 0) return 'ALARM';
+  if (i.decided === 'CONFIRMED_YES') return 'CLEAR';
+  if (!i.scanOk) return 'REVIEW';
+  return 'CLEAR';
 }
 
 /** When to re-check the mailbox after sending, in minutes. "2,10,30" → [2,10,30]. */
@@ -104,8 +173,16 @@ export function pastLastCheck(sentAt: Date, schedule: number[], now: Date): bool
  */
 export function renderVerifyEmail(
   template: { subject: string; body: string },
-  v: { displayName: string; code: string; when: string; where: string; replyMailbox: string; helpdesk: string }
+  v: {
+    displayName: string; code: string; when: string; where: string; replyMailbox: string;
+    helpdesk: string; senderName: string; orgName: string;
+  }
 ): { subject: string; text: string } {
+  // {sender} is the security sender name ("District Security" by default); {org} is the
+  // organisation, falling back to {sender} when unset so a template that uses {org} always
+  // renders a name rather than an empty gap.
+  const sender = v.senderName.trim() || 'District Security';
+  const org = v.orgName.trim() || sender;
   const fill = (s: string) =>
     s
       .replaceAll('{name}', v.displayName)
@@ -113,7 +190,9 @@ export function renderVerifyEmail(
       .replaceAll('{when}', v.when)
       .replaceAll('{where}', v.where)
       .replaceAll('{reply}', v.replyMailbox)
-      .replaceAll('{helpdesk}', v.helpdesk);
+      .replaceAll('{helpdesk}', v.helpdesk)
+      .replaceAll('{sender}', sender)
+      .replaceAll('{org}', org);
   // The code is forced into the subject even if the template forgets it, so a reply can be
   // matched back to this sign-in.
   let subject = fill(template.subject);

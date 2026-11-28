@@ -5,12 +5,15 @@ import {
   flagsFromAccountCheck,
   DEFAULT_PROTECTED_SUBJECTS,
   gamCompleted,
+  isTransientGamError,
   assertSweepSafe,
   reachedEnd,
   trashIdsArgs,
   labelIdsArgs,
   gamPathReason,
   parseRemovableItems,
+  verifyIdsArgs,
+  parseIdLabels,
   type GamSettings
 } from './gam';
 
@@ -153,6 +156,26 @@ describe('gamCompleted — exit 60 is not failure', () => {
   });
 });
 
+describe('isTransientGamError — retry a blip, not a bug', () => {
+  it('matches the 401 Invalid Credentials the report ingest actually saw', () => {
+    expect(isTransientGamError('ERROR: 401: authError - Invalid Credentials')).toBe(true);
+  });
+  it('matches rate limits and 5xx backend blips', () => {
+    expect(isTransientGamError('ERROR: 429: rateLimitExceeded')).toBe(true);
+    expect(isTransientGamError('ERROR: 503: Service unavailable, try again later')).toBe(true);
+    expect(isTransientGamError('backendError: internal error, please try again')).toBe(true);
+    expect(isTransientGamError('invalid_grant: Token has been expired or revoked.')).toBe(true);
+  });
+  it('does NOT match a deterministic failure (a bad query / syntax)', () => {
+    expect(isTransientGamError('ERROR: Invalid argument >>>maxitems<<<')).toBe(false);
+    expect(isTransientGamError('ERROR: 400: Invalid query')).toBe(false);
+    expect(isTransientGamError('')).toBe(false);
+  });
+  it('does NOT match a clean no-entities run', () => {
+    expect(isTransientGamError('Got 0 Messages that matched query')).toBe(false);
+  });
+});
+
 describe('assertSweepSafe — Message-ID', () => {
   it('accepts a single Message-ID — the narrowest query there is', () => {
     // Refused as "too broad" on 2026-09-29 while a BEC sat in one mailbox.
@@ -172,7 +195,7 @@ describe('assertSweepSafe — Message-ID', () => {
   });
 });
 
-import { sweptMailboxes } from './gam';
+import { sweptMailboxes, sweptMailboxCounts } from './gam';
 describe('sweptMailboxes', () => {
   it('lists only mailboxes where the sweep actually acted', () => {
     const out = [
@@ -184,6 +207,20 @@ describe('sweptMailboxes', () => {
   });
   it('returns nothing for a sweep that matched nothing', () => {
     expect(sweptMailboxes('User: a@b.org, Messages: 0, No Messages matched')).toEqual([]);
+  });
+});
+
+describe('sweptMailboxCounts', () => {
+  it('maps each swept mailbox to how many it trashed, skipping no-match mailboxes', () => {
+    const out = [
+      'User: pat.morgan@example.org, Messages: 1, Trash 1 Messages',
+      'User: zoe.adams@example.org, Messages: 0, Not Trashed: No Messages matched',
+      'User: Nic.Fowler@example.org, Messages: 3, Trash 3 Messages'
+    ].join('\n');
+    const m = sweptMailboxCounts(out);
+    expect(m.get('pat.morgan@example.org')).toBe(1);
+    expect(m.get('nic.fowler@example.org')).toBe(3);
+    expect(m.has('zoe.adams@example.org')).toBe(false);
   });
 });
 
@@ -267,5 +304,39 @@ describe('parseRemovableItems (kill persistence)', () => {
       '===== forward (exit 0) =====', 'User: victim@example.org, Forward Enabled: False'
     ].join('\n');
     expect(parseRemovableItems(clean)).toEqual([]);
+  });
+});
+
+describe('verifyIdsArgs / parseIdLabels — the hand-pick read-back', () => {
+  it('builds the print-by-id command GAM 7.48 accepts, dropping ids that are not Gmail ids', () => {
+    expect(verifyIdsArgs('A@Example.org', ['18c0ffee', 'bad id!', 'abc_-9'])).toEqual([
+      'user', 'a@example.org', 'print', 'messages', 'ids', '18c0ffee,abc_-9', 'headers', 'From,Subject', 'showlabels'
+    ]);
+  });
+
+  it('returns null for a bad mailbox or no valid ids', () => {
+    expect(verifyIdsArgs('not-a-mailbox', ['18c0ffee'])).toBeNull();
+    expect(verifyIdsArgs('a@example.org', ['', 'x y'])).toBeNull();
+  });
+
+  it('parses labels as space-separated tokens and tolerates stderr mixed into the capture', () => {
+    // Shapes from the live box, 2026-10-14: labels column is `TRASH CATEGORY_UPDATES`.
+    const out = [
+      'User: a@example.org, Show 2 Messages',
+      'User,threadId,id,From,Subject,LabelsCount,Labels',
+      'a@example.org,t1,id1,x@y.example,"Hi, there",2,TRASH CATEGORY_UPDATES',
+      'a@example.org,t2,id2,x@y.example,Hello,3,UNREAD INBOX IMPORTANT',
+      ''
+    ].join('\n');
+    const m = parseIdLabels(out);
+    expect(m.get('id1')).toEqual(['TRASH', 'CATEGORY_UPDATES']);
+    expect(m.get('id2')).toContain('INBOX');
+    expect(m.get('id2')).not.toContain('TRASH');
+    expect(m.has('t1')).toBe(false);
+  });
+
+  it('returns an empty map when there is no CSV header (the command failed before printing)', () => {
+    expect(parseIdLabels('User: a@example.org, User Print Failed: invalid_grant\n').size).toBe(0);
+    expect(parseIdLabels('').size).toBe(0);
   });
 });

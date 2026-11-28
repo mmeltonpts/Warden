@@ -3,7 +3,7 @@ import { headers } from 'next/headers';
 import { currentUser, createSession, hashPassword } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings, getSettingsForDisplay, saveSettings, destructiveAllowed } from '@/lib/settings';
-import { SECTIONS, BLURB, OPTIONAL_SECTIONS, patchFromForm, missingRequired } from '@/lib/settings-form';
+import { SECTIONS, BLURB, OPTIONAL_SECTIONS, patchFromForm, applyImageFields, missingRequired } from '@/lib/settings-form';
 import { SettingsFields } from '@/components/SettingsFields';
 import { PendingButton } from '@/components/PendingButton';
 import {
@@ -210,7 +210,11 @@ async function saveSection(formData: FormData, then: 'next' | 'test') {
   if (!u || u.role !== 'ADMIN') redirect('/login');
   const section = String(formData.get('__section') ?? '');
   if (!SECTIONS.includes(section)) redirect(href('Welcome'));
-  await saveSettings(prisma, patchFromForm(section, formData) as never, u.email);
+  const patch = patchFromForm(section, formData);
+  // Optional image fields (e.g. the logo). An invalid upload must not block setup, which is
+  // about getting required settings in place — the logo can be set later from Settings.
+  try { await applyImageFields(section, formData, patch); } catch { /* ignore during setup */ }
+  await saveSettings(prisma, patch as never, u.email);
   const now = (await getSettings(prisma)) as unknown as Record<string, unknown>;
   if (missingRequired(section, now).length) redirect(href(section, '&error=required'));
   await markStep(prisma, section, 'saved', u.email);

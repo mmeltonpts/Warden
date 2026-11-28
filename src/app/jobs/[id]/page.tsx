@@ -4,7 +4,7 @@ import { revalidatePath } from 'next/cache';
 import Link from 'next/link';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { getSettings, destructiveAllowed } from '@/lib/settings';
+import { getSettings, saveSettings, destructiveAllowed } from '@/lib/settings';
 import { assertSweepSafe, protectiveSuffix, UnsafeQueryError, parseAccountCheck, parseRemovableItems, LOG_DIR } from '@/lib/gam';
 import { ShieldAlert, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react';
 import { readFile } from 'node:fs/promises';
@@ -12,6 +12,7 @@ import path from 'node:path';
 import { RESPONSE_ACTIONS, isResponseAction, isRemoveKind, type ResponseAction, type RemoveKind } from '@/lib/response-actions';
 import { runUserAction, runRemoveAction, userSuspended } from '@/lib/user-actions';
 import { holdOnce, takeOnce } from '@/lib/onetime';
+import { sweepPrerequisiteReason, protectedFindingReason } from '@/lib/sweep-gate';
 import { ConfirmAction } from '@/components/ConfirmAction';
 import { Live } from './Live';
 import { HOST_CMD } from '@/lib/runtime';
@@ -49,7 +50,14 @@ const ERRORS: Record<string, string> = {
     'A sweep is never re-run from a button. Open the scope it came from and pass the ' +
     'preview gate again, with the current counts in front of you.',
   nopick: 'Nothing was done. No messages were selected.',
-  reason: 'Nothing was done. A reason is required so the audit records why these were removed.'
+  reason: 'Nothing was done. A reason is required so the audit records why these were removed.',
+  prereq:
+    'Nothing was done. A sweep is created only from a completed scope with findings, and this ' +
+    'job is not one. Re-run the scope and pass the preview gate again.',
+  allprotected:
+    'Nothing was done. Every selected message is protected — a responder report or an internal ' +
+    'sender — and those are never trashed.',
+  destructive: 'Nothing was done. Destructive operations are disabled on this host.'
 };
 
 const REMOVE_LABEL: Record<RemoveKind, string> = {
@@ -152,7 +160,13 @@ export default async function JobPage({
     const confirm = String(formData.get('confirm') ?? '').trim();
     if (confirm !== 'SWEEP') redirect(`/jobs/${id}?error=confirm`);
 
+    if (!destructiveAllowed()) redirect(`/jobs/${id}?error=destructive`);
+
+    // The gate the form rendering applies, as a server-side rule: a completed SCOPE with
+    // findings. The worker re-checks the query and the destructive gate at execution time.
     const parent = await prisma.wardenJob.findUnique({ where: { id } });
+    const total = await prisma.wardenFinding.count({ where: { jobId: id } });
+    if (sweepPrerequisiteReason(parent, total)) redirect(`/jobs/${id}?error=prereq`);
     if (!parent?.query) redirect(`/jobs/${id}`);
 
     const sweep = await prisma.wardenJob.create({
@@ -178,7 +192,7 @@ export default async function JobPage({
     const u = await currentUser();
     if (!u) redirect('/login');
     if (u.role === 'ANALYST') redirect(`/jobs/${id}?error=role`);
-    if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') redirect(`/jobs/${id}`);
+    if (!destructiveAllowed()) redirect(`/jobs/${id}?error=destructive`);
     if (String(formData.get('confirm') ?? '').trim() !== 'SWEEP') redirect(`/jobs/${id}?error=confirm`);
     const reason = String(formData.get('reason') ?? '').trim();
     if (!reason) redirect(`/jobs/${id}?error=reason`);
@@ -186,20 +200,30 @@ export default async function JobPage({
     const picked = formData.getAll('pick').map(String).filter(Boolean);
     if (!picked.length) redirect(`/jobs/${id}?error=nopick`);
 
-    // Resolve the picks to (mailbox, id) from the database — only rows that belong to THIS
-    // scope and carry a real mailbox and Gmail id. The browser never decides what gets trashed.
+    // Same gate as the query sweep, server-side: a completed SCOPE with findings.
+    const parent = await prisma.wardenJob.findUnique({ where: { id } });
+    const total = await prisma.wardenFinding.count({ where: { jobId: id } });
+    if (sweepPrerequisiteReason(parent, total)) redirect(`/jobs/${id}?error=prereq`);
+
+    // Resolve the picks against the database — only rows that belong to THIS scope and carry a
+    // real mailbox and Gmail id — and screen them against the responder protections the query
+    // sweep applies through its suffix. The browser never decides what gets trashed, and a
+    // protected row ticked anyway (the checkbox is disabled, but a form is a form) is dropped
+    // here. The job carries finding ids, not resolved addresses: the worker re-resolves and
+    // re-screens at execution time.
+    const cur = await getSettings(prisma);
     const rows = await prisma.wardenFinding.findMany({
       where: { id: { in: picked.slice(0, 500) }, jobId: id, msgId: { not: null }, mailbox: { not: null } },
-      select: { mailbox: true, msgId: true }
+      select: { id: true, sender: true, subject: true }
     });
-    const items = rows.map((r) => ({ mailbox: r.mailbox as string, id: r.msgId as string }));
-    if (!items.length) redirect(`/jobs/${id}?error=nopick`);
+    if (!rows.length) redirect(`/jobs/${id}?error=nopick`);
+    const allowed = rows.filter((r) => !protectedFindingReason(r, cur));
+    if (!allowed.length) redirect(`/jobs/${id}?error=allprotected`);
 
-    const parent = await prisma.wardenJob.findUnique({ where: { id } });
     const job = await prisma.wardenJob.create({
       data: {
         kind: 'SWEEP', operatorId: u.id, domainKey: parent?.domainKey ?? 'staff',
-        parentId: id, argsJson: JSON.stringify({ items, reason })
+        parentId: id, argsJson: JSON.stringify({ findingIds: allowed.map((r) => r.id), reason })
       }
     });
     revalidatePath('/jobs');
@@ -360,6 +384,38 @@ export default async function JobPage({
     redirect(`/jobs/${id}?${params.toString()}`);
   }
 
+  /**
+   * Allow-list an OAuth app from the account check — the "I recognise this, stop flagging it"
+   * action. ADMIN only (allow-listing is a trust decision). Pins the app's client ID onto
+   * oauthWatch.allowClientIds, and clears any open grant-watch flags for that client so the
+   * /grants queue agrees. A native OS mail client (iOS, macOS) is usually already covered by the
+   * name allow-list; this is for anything else you vouch for.
+   */
+  async function allowApp(formData: FormData) {
+    'use server';
+    const u = await currentUser();
+    if (!u) redirect('/login');
+    if (u.role !== 'ADMIN') redirect(`/jobs/${id}?error=respforbidden`);
+    const clientId = String(formData.get('clientId') ?? '').trim();
+    const name = String(formData.get('name') ?? '').trim();
+    if (!clientId && !name) redirect(`/jobs/${id}`);
+    const cur = await getSettings(prisma);
+    const ids = new Set(cur.oauthWatch.allowClientIds);
+    if (clientId) ids.add(clientId);
+    await saveSettings(prisma, { oauthWatch: { ...cur.oauthWatch, allowClientIds: [...ids] } }, u.email);
+    if (clientId) {
+      await prisma.wardenGrantFlag
+        .updateMany({ where: { clientId, state: 'NEW' }, data: { state: 'BENIGN', reviewedBy: u.email, reviewedAt: new Date() } })
+        .catch(() => undefined);
+    }
+    await prisma.wardenAudit
+      .create({ data: { operator: u.email, action: 'oauth_allow', target: clientId || name, detail: `allow-listed ${name || clientId}` } })
+      .catch(() => undefined);
+    const msg = `Allow-listed ${name || clientId}. Re-run the account check to see it clear.`;
+    revalidatePath(`/jobs/${id}`);
+    redirect(`/jobs/${id}?${new URLSearchParams({ respmsg: msg, respok: '1' }).toString()}`);
+  }
+
   // Account-check response panel data: the mailbox, and whether it is currently suspended.
   const acMailbox = job.kind === 'ACCOUNT_CHECK'
     ? (job.query || (() => { try { return JSON.parse(job.argsJson ?? '{}').user as string; } catch { return ''; } })())
@@ -386,7 +442,12 @@ export default async function JobPage({
     job.kind === 'ACCOUNT_CHECK' && (job.status === 'DONE' || job.status === 'INCOMPLETE')
       ? await readFile(path.join(LOG_DIR, `${job.id}.out`), 'utf8').catch(() => '')
       : '';
-  const acReport = acBlob ? parseAccountCheck(acBlob) : null;
+  const acReport = acBlob
+    ? parseAccountCheck(acBlob, {
+        clientIds: new Set(s.oauthWatch.allowClientIds),
+        namePatterns: s.oauthWatch.allowNames
+      })
+    : null;
   // The filters/forwarding/delegates a check found, as removable items. Responder/admin only;
   // an analyst sees the findings but not the remove controls.
   const removableItems = acBlob && acMailbox && user.role !== 'ANALYST' ? parseRemovableItems(acBlob) : [];
@@ -485,13 +546,28 @@ export default async function JobPage({
                 All {acReport.apps.length} connected app{acReport.apps.length === 1 ? '' : 's'} (OAuth) — what each one can do
               </summary>
               <table className="mt-2 w-full border-collapse text-xs">
-                <thead><tr className="border-b text-left"><th className="th">App</th><th className="th w-24">Access</th><th className="th">Scopes</th></tr></thead>
+                <thead><tr className="border-b text-left"><th className="th">App</th><th className="th w-24">Access</th><th className="th">Scopes</th>{user.role === 'ADMIN' && <th className="th w-20" />}</tr></thead>
                 <tbody>
                   {acReport.apps.map((a, i) => (
                     <tr key={i} className="border-b align-top">
                       <td className="td">{a.name}</td>
-                      <td className="td">{a.mailAccess ? <span className="pill pill-high">mail</span> : <span className="text-text-muted">sign-in only</span>}</td>
+                      <td className="td">
+                        {a.allowed ? <span className="pill pill-ok" title="On your OAuth allow-list">allowed</span>
+                          : a.mailAccess ? <span className="pill pill-high">mail</span>
+                          : <span className="text-text-muted">sign-in only</span>}
+                      </td>
                       <td className="td mono text-text-muted">{a.scopes.join('  ')}</td>
+                      {user.role === 'ADMIN' && (
+                        <td className="td">
+                          {a.mailAccess && !a.allowed && a.clientId && (
+                            <form action={allowApp}>
+                              <input type="hidden" name="clientId" value={a.clientId} />
+                              <input type="hidden" name="name" value={a.name} />
+                              <button className="btn px-2 py-0.5 text-xs" title="Add this app to the OAuth allow-list">Allow</button>
+                            </form>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -503,6 +579,8 @@ export default async function JobPage({
             Read-only enumeration of filters, forwarding, delegates, app passwords and OAuth grants — the
             places a takeover hides, because they survive a password reset. A native mail app (Apple Mail,
             Outlook) legitimately holds a mail scope, so &ldquo;review&rdquo; means <em>look</em>, not <em>alarm</em>.
+            An app on your allow-list shows as <span className="pill pill-ok">allowed</span> and no longer
+            counts toward review; <strong>Allow</strong> (admins) adds one you recognise, like iOS Mail.
           </p>
         </div>
       )}
@@ -932,17 +1010,28 @@ export default async function JobPage({
             only what you tick: no query, nothing to refuse, no other mailbox reached.
           </p>
           <div className="max-h-96 divide-y overflow-y-auto rounded border">
-            {pickRows.map((m) => (
-              <label key={m.id} className="flex cursor-pointer items-start gap-2 p-2 text-xs hover:bg-bg-elevated">
-                <input type="checkbox" name="pick" value={m.id} className="mt-0.5" />
-                <span className="min-w-0">
-                  <span className="mono text-text-muted">{m.mailbox}</span>
-                  {m.dateHdr ? <span className="text-text-muted"> &middot; {m.dateHdr}</span> : null}
-                  <span className="block break-words">{m.subject ?? '(no subject)'}</span>
-                  {m.sender ? <span className="mono block text-text-muted">{m.sender}</span> : null}
-                </span>
-              </label>
-            ))}
+            {pickRows.map((m) => {
+              // Responder reports and internal senders are listed (they are the record of who
+              // reported) but cannot be ticked: the query sweep spares them by suffix, and this
+              // path has no suffix, so the protection has to be visible here.
+              const guarded = protectedFindingReason(m, s);
+              return (
+                <label
+                  key={m.id}
+                  className={`flex items-start gap-2 p-2 text-xs ${guarded ? 'opacity-70' : 'cursor-pointer hover:bg-bg-elevated'}`}
+                  title={guarded ? `Protected — ${guarded}` : undefined}
+                >
+                  <input type="checkbox" name="pick" value={m.id} className="mt-0.5" disabled={!!guarded} />
+                  <span className="min-w-0">
+                    <span className="mono text-text-muted">{m.mailbox}</span>
+                    {m.dateHdr ? <span className="text-text-muted"> &middot; {m.dateHdr}</span> : null}
+                    {guarded ? <span className="pill pill-ok ml-2">protected &middot; {guarded}</span> : null}
+                    <span className="block break-words">{m.subject ?? '(no subject)'}</span>
+                    {m.sender ? <span className="mono block text-text-muted">{m.sender}</span> : null}
+                  </span>
+                </label>
+              );
+            })}
           </div>
           {pickableTruncated && (
             <p className="text-xs text-warning">
@@ -968,7 +1057,9 @@ export default async function JobPage({
           </div>
           <p className="text-xs text-text-muted">
             Recorded in the audit log with your reason. These go straight to Trash by id; no
-            domain-wide scan runs.
+            domain-wide scan runs. Each id is then read back and must be in Trash &mdash; anything
+            GAM reported done that is not there is listed as a survivor, never counted as removed.
+            Responder reports and internal senders are shown but cannot be selected.
           </p>
         </form>
       )}

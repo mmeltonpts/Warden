@@ -100,6 +100,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history + tags so the changelog below can diff against the previous tag.
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: sbom
@@ -111,7 +114,19 @@ jobs:
         run: |
           PRE=""
           [[ "$TAG" == v0.* || "$TAG" == *-* ]] && PRE="--prerelease"
-          cat > notes.md <<EOF
+          # A real changelog from the commit subjects since the previous tag. Direct-to-main
+          # commits never appear in GitHub's PR-based --generate-notes, so the in-app update
+          # checker (which shows this body) would otherwise see only boilerplate.
+          PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          RANGE="$TAG"
+          [ -n "$PREV" ] && RANGE="${PREV}..${TAG}"
+          {
+            echo "## What's changed"
+            echo
+            git log --no-merges --pretty='- %s' "$RANGE" || true
+            echo
+          } > notes.md
+          cat >> notes.md <<EOF
           ## Install
 
           **On a VM** (Ubuntu 24.04):

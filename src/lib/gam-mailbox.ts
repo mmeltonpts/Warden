@@ -8,6 +8,7 @@
  */
 import { execFile } from 'node:child_process';
 import { csvRecords } from './gmaillog';
+import { flagsFromAccountCheck } from './gam';
 
 function run(gamPath: string, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string }> {
   return new Promise((resolve) => {
@@ -64,7 +65,9 @@ export async function findReplies(
 ): Promise<Array<{ from: string; subject: string; date: string; body: string }>> {
   const { stdout } = await run(gamPath, [
     'user', replyMailbox, 'print', 'messages',
-    'query', `"${code}" newer_than:${lookbackDays}d in:anywhere`,
+    // -from:me drops the sent copy (the reply mailbox is also the sender); callers still
+    // filter by sender, since an alias or a relay can defeat -from:me.
+    'query', `"${code}" newer_than:${lookbackDays}d in:anywhere -from:me`,
     'headers', 'From,Subject,Date',
     'showbody'
   ]);
@@ -96,4 +99,33 @@ export async function suspiciousFilters(gamPath: string, mailbox: string): Promi
     }
   }
   return hits;
+}
+
+/**
+ * A fast persistence scan of one mailbox, run when a verification resolves: forwarding,
+ * forwarding addresses, delegates and mail-capable OAuth grants — the takeover shapes that
+ * survive a password reset. These are exactly the `show` reads behind the on-demand account
+ * check, scored by the same `flagsFromAccountCheck`, so the verdict here matches what a
+ * responder sees on the Accounts page.
+ *
+ * Deliberately NOT `show filters` or `show asps`: an ordinary user has benign filters, so
+ * folding "has any filter" into this would flag almost everyone. The hide-the-warnings filter
+ * shape is caught separately by suspiciousFilters(). Returns `ok:false` if any read failed, so
+ * a clean result can never be claimed from an incomplete scan.
+ */
+export async function accountScan(gamPath: string, mailbox: string): Promise<{ ok: boolean; findings: string[] }> {
+  const reads: string[][] = [
+    ['user', mailbox, 'show', 'forward'],
+    ['user', mailbox, 'show', 'forwardingaddresses'],
+    ['user', mailbox, 'show', 'delegates'],
+    ['user', mailbox, 'show', 'tokens']
+  ];
+  let combined = '';
+  let ok = true;
+  for (const args of reads) {
+    const { code, stdout } = await run(gamPath, args);
+    if (code !== 0) ok = false;
+    combined += '\n' + stdout;
+  }
+  return { ok, findings: flagsFromAccountCheck(combined) };
 }

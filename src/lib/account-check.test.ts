@@ -51,6 +51,24 @@ describe('parseAccountCheck', () => {
     expect(r.apps.filter((a) => a.mailAccess).map((a) => a.name)).toEqual(['iOS']);
   });
 
+  it('treats an allow-listed mail app (by name) as expected, not review', () => {
+    const r = parseAccountCheck(CLEAN, { clientIds: new Set(), namePatterns: ['iOS'] });
+    const apps = r.mechanisms.find((m) => m.name.startsWith('Connected apps'))!;
+    expect(apps.status).toBe('clean'); // iOS is allow-listed, so nothing left to review
+    expect(apps.detail).toEqual([]);
+    expect(r.verdict).toBe('clean');
+    expect(r.apps.find((a) => a.name === 'iOS')!.allowed).toBe(true);
+  });
+
+  it('allow-lists by exact client ID as well as name', () => {
+    const r = parseAccountCheck(CLEAN, {
+      clientIds: new Set(['450232826690-x.apps.googleusercontent.com']),
+      namePatterns: []
+    });
+    expect(r.mechanisms.find((m) => m.name.startsWith('Connected apps'))!.status).toBe('clean');
+    expect(r.verdict).toBe('clean');
+  });
+
   it('flags filters, forwarding and delegates as review', () => {
     const blob = `===== filters (exit 0) =====
 User: b@example.org, Show 1 Filters

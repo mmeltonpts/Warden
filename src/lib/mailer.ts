@@ -89,6 +89,53 @@ function seen(): Map<string, number> {
   return g.wardenMailSeen;
 }
 
+// ─── branding ──────────────────────────────────────────────────────────────────
+/**
+ * What this tool calls itself in its own operator-facing notifications — the wordmark, the
+ * footer, and the prefix on digest subjects. Set once from settings (getSettings calls
+ * setBrand) and read wherever a message is built, so a district running its own Warden can
+ * rename it entirely from the UI without this being threaded through every call site. The
+ * default reproduces the historic hardcoded "Warden", so an unconfigured install is unchanged.
+ *
+ * Pinned to globalThis for the same reason as the throttle map: the route handlers and the
+ * worker are different module instances.
+ */
+export interface Brand {
+  productName: string;
+  orgName: string;
+  /** Optional logo as a data: URI; embedded inline (CID) in HTML notifications. */
+  logo: string;
+}
+const DEFAULT_BRAND: Brand = { productName: 'Warden', orgName: '', logo: '' };
+type GBrand = typeof globalThis & { wardenBrand?: Brand };
+
+export function setBrand(b: Partial<Brand> | undefined): void {
+  (globalThis as GBrand).wardenBrand = {
+    productName: (b?.productName ?? '').trim() || 'Warden',
+    orgName: (b?.orgName ?? '').trim(),
+    logo: (b?.logo ?? '').trim()
+  };
+}
+
+export function getBrand(): Brand {
+  return (globalThis as GBrand).wardenBrand ?? DEFAULT_BRAND;
+}
+
+/** The CID used for the inline logo attachment and the matching `<img src="cid:…">`. */
+const LOGO_CID = 'brandlogo';
+
+/** Decode a `data:<type>;base64,<data>` URI to a mail attachment, or null if it isn't one. */
+function logoAttachment(dataUri: string): { content: Buffer; contentType: string; filename: string; cid: string } | null {
+  const m = /^data:([a-z0-9.+/-]+);base64,(.+)$/is.exec(dataUri.trim());
+  if (!m) return null;
+  try {
+    const ext = (m[1].split('/')[1] || 'png').replace('+xml', '').replace('jpeg', 'jpg');
+    return { content: Buffer.from(m[2], 'base64'), contentType: m[1], filename: `logo.${ext}`, cid: LOGO_CID };
+  } catch {
+    return null;
+  }
+}
+
 function transport(s: MailSettings): Transporter {
   return nodemailer.createTransport({
     host: s.host,
@@ -112,7 +159,7 @@ export async function sendMail(
   to: string[],
   subject: string,
   text: string,
-  opts: { throttleKey?: string; html?: string; messageId?: string; replyTo?: string } = {}
+  opts: { throttleKey?: string; html?: string; messageId?: string; replyTo?: string; unbranded?: boolean } = {}
 ): Promise<MailResult> {
   if (!s.enabled) return { status: 'disabled' };
   const rcpt = to.map((x) => x.trim()).filter(Boolean);
@@ -122,6 +169,11 @@ export async function sendMail(
   const last = seen().get(key) ?? 0;
   if (Date.now() - last < s.throttleMinutes * 60_000) return { status: 'throttled' };
 
+  // Inline logo: only for HTML messages, and only when a logo is configured. The header's
+  // <img src="cid:brandlogo"> resolves to this attachment, so the image ships with the message
+  // and renders without an external fetch (which clients block and which leaks a tracking pixel).
+  const logo = opts.html ? logoAttachment(getBrand().logo) : null;
+
   try {
     await transport(s).sendMail({
       from: s.from,
@@ -129,17 +181,23 @@ export async function sendMail(
       subject,
       text,
       ...(opts.html ? { html: opts.html } : {}),
+      ...(logo ? { attachments: [logo] } : {}),
       // A fixed Message-ID lets a caller find this exact message again in the recipient's
       // mailbox (the sign-in verification reads its own labels back). nodemailer wants the
       // angle brackets; callers pass the bare id.
       ...(opts.messageId ? { messageId: opts.messageId.startsWith('<') ? opts.messageId : `<${opts.messageId}>` } : {}),
       ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
       headers: {
-        // Keeps notifications out of anyone's vacation-responder loop, and marks them
-        // machine-generated for any downstream filtering.
+        // Keeps notifications out of anyone's vacation-responder loop. Generic headers that
+        // name nothing, so they are safe on staff-facing mail too.
         'Auto-Submitted': 'auto-generated',
         'X-Auto-Response-Suppress': 'All',
-        'X-Warden-Notification': '1'
+        // Marks the message as a Warden notification for any downstream filtering. Omitted on
+        // `unbranded` mail — the staff sign-in verification — which must read as an ordinary
+        // District Security notice and carry no fixed, tool-identifying header: a stable marker
+        // is precisely what an attacker on a compromised mailbox would filter on to make the
+        // verification email silently disappear.
+        ...(opts.unbranded ? {} : { 'X-Warden-Notification': '1' })
       }
     });
     seen().set(key, Date.now());
@@ -234,7 +292,7 @@ export function render(o: {
     if (b.note) t.push(b.note, '');
   }
   if (o.cta) t.push(`${o.cta.label}: ${o.cta.href}`, '');
-  t.push('—', `Warden · ${o.baseUrl}`, 'Automated notification. Do not reply — this address is not monitored.');
+  t.push('—', `${getBrand().productName} · ${o.baseUrl}`, 'Automated notification. Do not reply — this address is not monitored.');
 
   // ── html ───────────────────────────────────────────────────────────────────
   const h: string[] = [];
@@ -310,7 +368,9 @@ export function render(o: {
     `<tr><td align="center" style="padding:22px 12px;">` +
     `<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;max-width:640px;background:#fff;border:1px solid ${C.line};border-radius:5px;">` +
     `<tr><td style="padding:20px 28px 4px;border-bottom:1px solid ${C.line};">` +
-    `<div style="font:700 11px/1 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;letter-spacing:.16em;color:${C.muted};">WARDEN</div>` +
+    (getBrand().logo
+      ? `<img src="cid:${LOGO_CID}" alt="${esc(getBrand().productName)}" style="display:block;max-height:30px;margin:0 0 6px;border:0;outline:none;text-decoration:none;">`
+      : `<div style="font:700 11px/1 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;letter-spacing:.16em;color:${C.muted};">${esc(getBrand().productName.toUpperCase())}</div>`) +
     `<h1 style="margin:8px 0 14px;font:600 19px/1.35 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:${C.ink};">${esc(o.title)}</h1>` +
     `</td></tr>` +
     (o.lede
@@ -320,7 +380,7 @@ export function render(o: {
     cta +
     `<tr><td style="padding:18px 28px 22px;border-top:1px solid ${C.line};">` +
     `<p style="margin:0;font:400 12px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:${C.muted};">` +
-    `Warden · <a href="${esc(o.baseUrl)}" style="color:${C.accent};text-decoration:none;">${esc(o.baseUrl)}</a><br>` +
+    `${esc(getBrand().productName)} · <a href="${esc(o.baseUrl)}" style="color:${C.accent};text-decoration:none;">${esc(o.baseUrl)}</a><br>` +
     `Automated notification. Do not reply — this address is not monitored.</p>` +
     `</td></tr></table></td></tr></table></body></html>`;
 
@@ -336,8 +396,8 @@ export function riskDigest(
   const top = flags[0];
   const subject =
     flags.length === 1
-      ? `Warden: risk flag ${top.score} — ${top.mailbox.split('@')[0]}`
-      : `Warden: ${flags.length} sign-in risk flags (highest ${top.score})`;
+      ? `${getBrand().productName}: risk flag ${top.score} — ${top.mailbox.split('@')[0]}`
+      : `${getBrand().productName}: ${flags.length} sign-in risk flags (highest ${top.score})`;
 
   const { text, html } = render({
     title: flags.length === 1 ? 'Sign-in risk flag' : `${flags.length} sign-in risk flags`,
@@ -385,8 +445,8 @@ export function grantDigest(
 
   const subject =
     groups.length === 1
-      ? `Warden: new mail-capable OAuth grant — ${groups[0][0].appName}`
-      : `Warden: ${groups.length} apps granted mail access (${flags.length} mailbox${flags.length === 1 ? '' : 'es'})`;
+      ? `${getBrand().productName}: new mail-capable OAuth grant — ${groups[0][0].appName}`
+      : `${getBrand().productName}: ${groups.length} apps granted mail access (${flags.length} mailbox${flags.length === 1 ? '' : 'es'})`;
 
   const { text, html } = render({
     title: 'New OAuth grants that can read or change mail',
@@ -437,8 +497,8 @@ export function forwardDigest(
   const one = items.length === 1;
   const kindWord = items[0]?.kind === 'delegate' ? 'delegate' : 'forward';
   const subject = one
-    ? `Warden: external ${kindWord} on ${items[0].mailbox.split('@')[0]}`
-    : `Warden: ${items.length} new external forwards/delegates`;
+    ? `${getBrand().productName}: external ${kindWord} on ${items[0].mailbox.split('@')[0]}`
+    : `${getBrand().productName}: ${items.length} new external forwards/delegates`;
 
   const { text, html } = render({
     title: 'New external forwarding or delegates',
@@ -479,8 +539,8 @@ export function reportDigest(
   const worst = o.campaigns[0];
   const subject =
     o.campaigns.length === 1 && worst
-      ? `Warden: ${o.created} new phish report${o.created === 1 ? '' : 's'} — ${worst.subject.slice(0, 60)}`
-      : `Warden: ${o.created} new phish reports across ${o.campaigns.length} campaigns`;
+      ? `${getBrand().productName}: ${o.created} new phish report${o.created === 1 ? '' : 's'} — ${worst.subject.slice(0, 60)}`
+      : `${getBrand().productName}: ${o.created} new phish reports across ${o.campaigns.length} campaigns`;
 
   const { text, html } = render({
     title: `${o.created} new phish report${o.created === 1 ? '' : 's'}`,
@@ -520,8 +580,8 @@ export function alertDigest(
   const kinds = [...new Set(o.items.map((i) => i.type))];
   const subject =
     o.items.length === 1
-      ? `Warden: ${o.items[0].type} — ${o.items[0].who}`
-      : `Warden: ${o.items.length} new alerts (${kinds.slice(0, 2).join(', ')}${kinds.length > 2 ? '…' : ''})`;
+      ? `${getBrand().productName}: ${o.items[0].type} — ${o.items[0].who}`
+      : `${getBrand().productName}: ${o.items.length} new alerts (${kinds.slice(0, 2).join(', ')}${kinds.length > 2 ? '…' : ''})`;
 
   const { text, html } = render({
     title: `${o.items.length} new alert${o.items.length === 1 ? '' : 's'} need a look`,
@@ -575,7 +635,7 @@ export function sweepNotice(
     cta: { label: 'Open jobs', href: `${baseUrl}/jobs` },
     baseUrl
   });
-  return { subject: `Warden: sweep trashed ${o.trashed} messages (${o.domain})`, text, html };
+  return { subject: `${getBrand().productName}: sweep trashed ${o.trashed} messages (${o.domain})`, text, html };
 }
 
 export function verifyAlert(
@@ -602,7 +662,7 @@ export function verifyAlert(
       cta: { label: 'Open jobs', href: `${baseUrl}/jobs` },
       baseUrl
     });
-    return { subject: `Warden: sweep NOT VERIFIED — check did not complete (${o.domain})`, text, html };
+    return { subject: `${getBrand().productName}: sweep NOT VERIFIED — check did not complete (${o.domain})`, text, html };
   }
 
   const { text, html } = render({
@@ -619,7 +679,7 @@ export function verifyAlert(
     cta: { label: 'Open jobs', href: `${baseUrl}/jobs` },
     baseUrl
   });
-  return { subject: `Warden: ${o.survivors} messages SURVIVED a sweep (${o.domain})`, text, html };
+  return { subject: `${getBrand().productName}: ${o.survivors} messages SURVIVED a sweep (${o.domain})`, text, html };
 }
 
 export function scanFailure(error: string, baseUrl: string): Message {
@@ -637,7 +697,7 @@ export function scanFailure(error: string, baseUrl: string): Message {
     cta: { label: 'Open console', href: baseUrl },
     baseUrl
   });
-  return { subject: 'Warden: scheduled sign-in scan FAILED', text, html };
+  return { subject: `${getBrand().productName}: scheduled sign-in scan FAILED`, text, html };
 }
 
 export function reportsQuietNotice(addresses: string, recentDays: number, baseUrl: string): Message {
@@ -661,7 +721,67 @@ export function reportsQuietNotice(addresses: string, recentDays: number, baseUr
     cta: { label: 'Open reports', href: `${baseUrl}/reports` },
     baseUrl
   });
-  return { subject: 'Warden: no phish reports arriving — check the report address', text, html };
+  return { subject: `${getBrand().productName}: no phish reports arriving — check the report address`, text, html };
+}
+
+/**
+ * A sign-in verification that resolved CLEAN — the all-clear, shown with the receipts that
+ * make it clean: what the person answered, where the verification email ended up, and what the
+ * account scan found (nothing). A clean verdict that shows no evidence is not worth sending.
+ */
+export function signInVerifiedClear(
+  o: { mailbox: string; signInTs: string; network: string; replyLine: string; emailState: string; scanLine: string },
+  baseUrl: string
+): Message {
+  const { text, html } = render({
+    title: 'Sign-in verified — all clear',
+    lede: `${o.replyLine} The account shows none of the takeover persistence this check looks for.`,
+    blocks: [
+      { rows: [['Mailbox', o.mailbox], ['Sign-in', o.signInTs], ['Network', o.network]] },
+      {
+        heading: 'What was checked',
+        items: [
+          { title: o.replyLine, severity: 'ok' },
+          { title: `Verification email: ${o.emailState}`, severity: 'ok' },
+          { title: `Account scan: ${o.scanLine}`, severity: 'ok' }
+        ]
+      },
+      { note: 'No action needed. This is the clean result, shown with the evidence behind it.' }
+    ],
+    cta: { label: 'Open sign-in risk', href: `${baseUrl}/risk` },
+    baseUrl
+  });
+  return { subject: `${getBrand().productName}: sign-in verified clear — ${o.mailbox.split('@')[0]}`, text, html };
+}
+
+/**
+ * A sign-in verification that could NOT be confirmed either way — nobody answered and the
+ * account scan did not complete, so "clean" cannot be claimed. Lower severity than the takeover
+ * alarm, but surfaced rather than swallowed, because silence from this mailer is the signal
+ * that a sign-in was confirmed safe.
+ */
+export function signInNeedsReview(
+  o: { mailbox: string; signInTs: string; network: string; reason: string; replyExcerpt?: string | null },
+  baseUrl: string
+): Message {
+  const { text, html } = render({
+    title: 'Sign-in needs review',
+    lede: o.reason,
+    blocks: [
+      { rows: [['Mailbox', o.mailbox], ['Sign-in', o.signInTs], ['Network', o.network]] },
+      {
+        heading: 'What to do',
+        items: [
+          { title: 'Confirm with the person whether this sign-in was them', severity: 'high' },
+          { title: 'Run a full account check (filters, forwarding, delegates, OAuth grants)', severity: 'high' }
+        ]
+      },
+      ...(o.replyExcerpt ? [{ heading: 'Their reply', lines: [o.replyExcerpt] }] : [])
+    ],
+    cta: { label: 'Open sign-in risk', href: `${baseUrl}/risk` },
+    baseUrl
+  });
+  return { subject: `${getBrand().productName}: sign-in needs review — ${o.mailbox.split('@')[0]}`, text, html };
 }
 
 export function welcomeNotice(
@@ -673,9 +793,10 @@ export function welcomeNotice(
     RESPONDER: 'Responder — you can execute sweeps, after previewing exactly what they touch.',
     ADMIN: 'Admin — full access, including settings and user management.'
   };
+  const brand = getBrand().productName;
   const { text, html } = render({
-    title: 'Your Warden account',
-    lede: `${o.invitedBy} created a Warden account for you.`,
+    title: `Your ${brand} account`,
+    lede: `${o.invitedBy} created a ${brand} account for you.`,
     blocks: [
       { rows: [['Console', baseUrl], ['Sign in as', o.email], ['Role', ROLE[o.role] ?? o.role]] },
       {
@@ -687,16 +808,17 @@ export function welcomeNotice(
         note: `If you were not expecting this, contact ${o.invitedBy} directly and do not sign in.`
       }
     ],
-    cta: { label: 'Open Warden', href: baseUrl },
+    cta: { label: `Open ${brand}`, href: baseUrl },
     baseUrl
   });
-  return { subject: 'Your Warden account', text, html };
+  return { subject: `Your ${brand} account`, text, html };
 }
 
 export function passwordResetNotice(o: { email: string; resetBy: string }, baseUrl: string): Message {
+  const brand = getBrand().productName;
   const { text, html } = render({
-    title: 'Your Warden password was reset',
-    lede: `${o.resetBy} reset the password on your Warden account (${o.email}).`,
+    title: `Your ${brand} password was reset`,
+    lede: `${o.resetBy} reset the password on your ${brand} account (${o.email}).`,
     blocks: [
       { rows: [['Console', baseUrl]] },
       {
@@ -707,8 +829,8 @@ export function passwordResetNotice(o: { email: string; resetBy: string }, baseU
         note: `If you did not expect this, contact ${o.resetBy}. A reset you did not request is worth asking about.`
       }
     ],
-    cta: { label: 'Open Warden', href: baseUrl },
+    cta: { label: `Open ${brand}`, href: baseUrl },
     baseUrl
   });
-  return { subject: 'Your Warden password was reset', text, html };
+  return { subject: `Your ${brand} password was reset`, text, html };
 }

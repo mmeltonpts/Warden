@@ -48,7 +48,9 @@ export const THEMES: Record<ThemeName, { label: string; tokens: ThemeTokens }> =
       '--bg-elevated': '39 45 55', //     #272d37
       '--border': '51 59 71', //          #333b47
       '--text-primary': '230 233 239', // #e6e9ef
-      '--text-muted': '139 147 161', //   #8b93a1
+      // Lightened from #8b93a1 so muted text clears WCAG AA 4.5:1 on the elevated panels
+      // (tabs, pills, cards), where the old value fell to ~3.9:1 and read as grey-on-grey.
+      '--text-muted': '160 168 182', //   #a0a8b6
       '--accent': '90 122 155', //        #5a7a9b slate — deliberately calm; the
       '--accent-hover': '116 152 189', // #7498bd loud colour here is `danger`
       ...SEVERITY
@@ -65,7 +67,9 @@ export const THEMES: Record<ThemeName, { label: string; tokens: ThemeTokens }> =
       '--bg-elevated': '46 46 46', //     #2e2e2e
       '--border': '58 58 58', //          #3a3a3a
       '--text-primary': '232 234 240', // #e8eaf0
-      '--text-muted': '138 138 138', //   #8a8a8a
+      // Lightened from #8a8a8a (~3.8:1 on the #2e2e2e panels — the grey-on-grey) to clear
+      // WCAG AA 4.5:1 across every surface while staying clearly dimmer than primary text.
+      '--text-muted': '166 170 178', //   #a6aab2
       // NOT CampusLink's ember #c0392b, and this is not a styling preference.
       //
       // #c0392b is byte-identical to `--danger`. With it here, `.btn-primary` and

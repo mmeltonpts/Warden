@@ -1,12 +1,18 @@
 import { describe, it, expect } from 'vitest';
 import { FIELDS, DEFAULTS } from './settings';
-import { SECTIONS, dig, patchFromForm, missingRequired, fieldsIn } from './settings-form';
+import { SECTIONS, dig, patchFromForm, applyImageFields, missingRequired, fieldsIn } from './settings-form';
 
 const form = (o: Record<string, string>) => {
   const f = new FormData();
   for (const [k, v] of Object.entries(o)) f.append(k, v);
   return f;
 };
+
+// A 1x1 transparent PNG.
+const PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64'
+);
 
 describe('every setting is reachable', () => {
   it('every field belongs to a section the Settings page and the wizard show', () => {
@@ -63,6 +69,51 @@ describe('patchFromForm', () => {
   it('only touches the posted section', () => {
     const p = patchFromForm('General', form({ consoleUrl: 'https://w.example.org:8443', 'domains.staff': 'evil.example' }));
     expect(p).toEqual({ consoleUrl: 'https://w.example.org:8443' });
+  });
+
+  it('skips image fields — they are read asynchronously, not as a string', () => {
+    const fd = new FormData();
+    fd.append('branding.logo', new File([PNG_BYTES], 'logo.png', { type: 'image/png' }));
+    // The text mapper must not write "[object File]" or a filename into branding.logo.
+    expect(patchFromForm('Branding', fd).branding).toBeUndefined();
+  });
+});
+
+describe('applyImageFields', () => {
+  const upload = (file?: File, remove?: boolean) => {
+    const fd = new FormData();
+    if (file) fd.append('branding.logo', file);
+    if (remove) fd.append('branding.logo__remove', 'on');
+    return fd;
+  };
+
+  it('stores an uploaded image as a data: URI', async () => {
+    const patch: Record<string, unknown> = {};
+    await applyImageFields('Branding', upload(new File([PNG_BYTES], 'logo.png', { type: 'image/png' })), patch);
+    const logo = (patch.branding as { logo: string }).logo;
+    expect(logo.startsWith('data:image/png;base64,')).toBe(true);
+    expect(Buffer.from(logo.split(',')[1], 'base64')).toEqual(PNG_BYTES);
+  });
+
+  it('clears the image when the remove box is ticked', async () => {
+    const patch: Record<string, unknown> = {};
+    await applyImageFields('Branding', upload(undefined, true), patch);
+    expect((patch.branding as { logo: string }).logo).toBe('');
+  });
+
+  it('leaves the stored image untouched when no file is chosen', async () => {
+    const patch: Record<string, unknown> = {};
+    await applyImageFields('Branding', upload(new File([], 'empty', { type: 'image/png' })), patch);
+    expect(patch.branding).toBeUndefined();
+  });
+
+  it('rejects an oversized or unsupported upload', async () => {
+    await expect(
+      applyImageFields('Branding', upload(new File([new Uint8Array(300 * 1024)], 'big.png', { type: 'image/png' })), {})
+    ).rejects.toThrow(/limit/i);
+    await expect(
+      applyImageFields('Branding', upload(new File([PNG_BYTES], 'x.svg', { type: 'image/svg+xml' })), {})
+    ).rejects.toThrow(/Unsupported/i);
   });
 });
 
