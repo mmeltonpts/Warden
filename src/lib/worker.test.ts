@@ -62,8 +62,13 @@ vi.mock('node:fs/promises', () => ({
   writeFile: async () => undefined
 }));
 
-import { runOne, messagesOutputReason, parseMessagesCsv } from './worker';
-import { sendMail } from './mailer';
+// Load the mailer mock to completion BEFORE the worker graph. Its factory is async (it awaits
+// the real module, which pulls in nodemailer), and worker.ts and settings.ts both import it; if
+// the worker is imported while that factory is still pending, one importer can be handed the
+// real module and `sendMail` is not the spy — an intermittent "not a spy" failure that showed
+// up when a nodemailer upgrade changed its load time. Sequential dynamic imports remove the race.
+const { sendMail } = await import('./mailer');
+const { runOne, messagesOutputReason, parseMessagesCsv } = await import('./worker');
 
 const HEADER = 'User,threadId,id,From,Subject,LabelsCount,Labels\n';
 const OP = { id: 'op1', email: 'responder@example.org', role: 'RESPONDER', disabled: false };
