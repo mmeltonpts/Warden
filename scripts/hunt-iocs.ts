@@ -32,6 +32,7 @@
 import { PrismaClient } from '@prisma/client';
 import { spawn } from 'node:child_process';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
+import { assertGamPath } from '../src/lib/gam';
 import { sendMail, render, defangUrl } from '../src/lib/mailer';
 import { huntTerms, attribute, UNATTRIBUTED, huntExclusions, isOwnTraffic } from '../src/lib/hunt';
 
@@ -47,6 +48,8 @@ function argDays(): number {
 /** stderr inherited, never an unread pipe — see CLAUDE.md. */
 function gam(gamPath: string, args: string[], timeoutMs = 1_800_000): Promise<string> {
   return new Promise((resolve) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 hits.
+    assertGamPath(gamPath);
     let out = '';
     const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'inherit'] });
     const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);

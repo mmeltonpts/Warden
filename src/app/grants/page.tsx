@@ -1,9 +1,11 @@
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
+import { WardenRiskState } from '@prisma/client';
 import { fmtTs } from '@/lib/time';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings, saveSettings } from '@/lib/settings';
+import { canTransition, parseState, readNote, triageErrorText } from '@/lib/triage-guards';
 import { PendingButton } from '@/components/PendingButton';
 
 export const dynamic = 'force-dynamic';
@@ -24,14 +26,20 @@ const STATE_LABEL: Record<string, string> = {
 };
 const FETCH_CAP = 5000;
 
+/** Back to a tab of this page, optionally with a banner. Only ever /grants, so never off-site. */
+const grantsView = (state: string, extra: Record<string, string> = {}) =>
+  `/grants?${new URLSearchParams({ state, ...extra }).toString()}`;
+
 export default async function GrantsPage({
   searchParams
 }: {
-  searchParams: Promise<{ state?: string; error?: string }>;
+  searchParams: Promise<{ state?: string; error?: string; held?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  const { state = 'NEW', error } = await searchParams;
+  const { state = 'NEW', error, held: heldParam } = await searchParams;
+  const errorMsg = triageErrorText(error);
+  const heldCount = Number.parseInt(heldParam ?? '', 10) || 0;
   const canAct = user.role !== 'ANALYST';
   const isAdmin = user.role === 'ADMIN';
 
@@ -63,51 +71,78 @@ export default async function GrantsPage({
         scopes: JSON.parse(rs[0].scopes) as string[],
         mailboxes,
         latest: rs[0].ts,
-        count: rs.length
+        count: rs.length,
+        confirmed: rs.filter((r) => r.state === 'CONFIRMED_COMPROMISE').length
       };
     })
     // Targeted (few mailboxes) first; then most recent.
     .sort((a, b) => a.mailboxes.length - b.mailboxes.length || b.latest.getTime() - a.latest.getTime());
 
-  // ── Add the app's client ID to the allow-list AND mark all its flags benign (ADMIN). The
+  // ── Add the app's client ID to the allow-list AND mark its NEW flags benign (ADMIN). The
   //    allow-list is by client ID, which an app cannot forge; future grants from it are
   //    suppressed at the scan. Reversible in Settings → OAuth grants.
+  //    NEW only, like Allow on an account check (jobs/[id]/page.tsx): this used to rewrite every
+  //    flag for the app, so allow-listing a rollout also cleared a CONFIRMED grant on the one
+  //    mailbox that was actually taken over through it. Ones being worked or confirmed stay put.
   async function allowlistApp(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
     if (u.role !== 'ADMIN') redirect('/grants?error=admin');
-    const clientId = String(formData.get('clientId'));
+    const clientId = String(formData.get('clientId') ?? '');
     if (!clientId) redirect('/grants');
     const s = await getSettings(prisma);
     const list = [...new Set([...(s.oauthWatch.allowClientIds ?? []), clientId])];
     await saveSettings(prisma, { oauthWatch: { allowClientIds: list } } as never, u.email);
     const res = await prisma.wardenGrantFlag.updateMany({
-      where: { clientId },
-      data: { state: 'BENIGN' as never, reviewedBy: u.email, reviewedAt: new Date() }
+      where: { clientId, state: 'NEW' },
+      data: { state: 'BENIGN', reviewedBy: u.email, reviewedAt: new Date() }
+    });
+    const held = await prisma.wardenGrantFlag.count({
+      where: { clientId, state: { in: ['INVESTIGATING', 'CONFIRMED_COMPROMISE'] } }
     });
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: 'grant:allowlist', target: clientId, resultCount: res.count, detail: `allow-listed OAuth client; ${res.count} flags cleared` }
+      data: {
+        operator: u.email, action: 'grant:allowlist', target: clientId, resultCount: res.count,
+        detail: `allow-listed OAuth client; ${res.count} NEW flags cleared${held ? `; ${held} investigating/confirmed left as they are` : ''}`
+      }
     });
     revalidatePath('/grants');
+    if (held || error || heldCount) redirect(grantsView(state, held ? { held: String(held) } : {}));
   }
 
   // ── Set every flag for one app to a state (Investigating / Confirmed / Benign). RESPONDER+.
+  //    A confirmed grant flag is an incident record, and "Benign all" used to rewrite those too
+  //    (retention then prunes BENIGN). Confirmed rows are skipped, and the count shown, unless
+  //    an ADMIN gave a reason — canTransition's rule for leaving a confirmed verdict.
   async function bulkState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
     if (u.role === 'ANALYST') redirect('/grants?error=role');
-    const clientId = String(formData.get('clientId'));
-    const next = String(formData.get('state'));
+    const clientId = String(formData.get('clientId') ?? '');
+    const next = parseState(formData.get('state'), Object.values(WardenRiskState));
+    if (!clientId || !next) redirect(grantsView(state, { error: 'invalid' }));
+    const note = readNote(formData.get('note'));
+    const override = canTransition(u.role, 'CONFIRMED_COMPROMISE', next, note).ok;
     const res = await prisma.wardenGrantFlag.updateMany({
-      where: { clientId },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+      where: { clientId, ...(override ? {} : { state: { not: 'CONFIRMED_COMPROMISE' as const } }) },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
+    const held = !override && next !== 'CONFIRMED_COMPROMISE'
+      ? await prisma.wardenGrantFlag.count({ where: { clientId, state: 'CONFIRMED_COMPROMISE' } })
+      : 0;
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: `grant:${next}`, target: clientId, resultCount: res.count, detail: `${res.count} flags for one app` }
+      data: {
+        operator: u.email, action: `grant:${next}`, target: clientId, resultCount: res.count,
+        detail: `${res.count} flags for one app` +
+          (held ? `; ${held} confirmed left as they are` : '') +
+          // Same marker as transitionDetail, so /audit's default view lists the override.
+          (override ? ` (ADMIN changed a confirmed verdict, where one was confirmed): ${note}` : '')
+      }
     });
     revalidatePath('/grants');
+    if (held || error || heldCount) redirect(grantsView(state, held ? { held: String(held) } : {}));
   }
 
   const truncated = rows.length >= FETCH_CAP;
@@ -120,13 +155,27 @@ export default async function GrantsPage({
           New apps granted access that can read or change mail — the persistence a password
           reset does not revoke. Grouped by app: a grant on one mailbox is the targeted-takeover
           shape; a grant on many is usually a rollout. Recognise an app? <strong>Allow-list it</strong>{' '}
-          and every flag for it clears and future ones are suppressed.
+          and its new flags clear and future ones are suppressed.
         </p>
       </header>
 
       {error === 'admin' && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
           <strong className="text-danger">Allow-listing an app changes a security setting — ADMIN only.</strong>
+        </div>
+      )}
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
+      {heldCount > 0 && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--warning) / 0.5)' }}>
+          <strong className="text-warning">
+            {heldCount} flag{heldCount === 1 ? ' was' : 's were'} for that app left as {heldCount === 1 ? 'it was' : 'they were'}.
+          </strong>{' '}
+          A one-click action never rewrites a confirmed verdict, and allow-listing clears only new flags.
+          {isAdmin ? ' To change confirmed ones, open the Confirmed tab and use “Change confirmed flags” on the app, saying why.' : ' An ADMIN can change confirmed ones, with a note.'}
         </div>
       )}
 
@@ -193,6 +242,34 @@ export default async function GrantsPage({
                           </form>
                         ))}
                       </div>
+                      {/* The buttons above skip confirmed flags. Changing those takes an ADMIN
+                          and a reason, which goes in the audit row. */}
+                      {g.confirmed > 0 && (isAdmin ? (
+                        <details className="text-right text-xs">
+                          <summary className="cursor-pointer text-text-muted">
+                            Change confirmed flags ({g.confirmed} in view)&hellip;
+                          </summary>
+                          <form action={bulkState} className="mt-1 space-y-1">
+                            <input type="hidden" name="clientId" value={g.clientId} />
+                            <input
+                              name="note" required maxLength={500}
+                              placeholder="Why — kept in the audit log"
+                              className="w-full rounded border bg-bg-elevated px-2 py-1 text-xs"
+                            />
+                            <div className="flex flex-wrap justify-end gap-1">
+                              {(['INVESTIGATING', 'BENIGN'] as const).map((st) => (
+                                <button key={st} name="state" value={st} className="btn px-2 py-1 text-xs">
+                                  {STATE_LABEL[st]} all, confirmed included
+                                </button>
+                              ))}
+                            </div>
+                          </form>
+                        </details>
+                      ) : (
+                        <div className="text-xs text-text-muted">
+                          {g.confirmed} confirmed &mdash; left as they are; an ADMIN can change them with a note.
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>

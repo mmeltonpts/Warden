@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   verifyQuery,
   protectiveSuffix,
@@ -7,10 +7,16 @@ import {
   gamCompleted,
   isTransientGamError,
   assertSweepSafe,
+  sweepTargetArgs,
+  sweepArgs,
+  runSweepInMailboxes,
+  DestructiveDisabledError,
+  UnsafeQueryError,
   reachedEnd,
   trashIdsArgs,
   labelIdsArgs,
   gamPathReason,
+  assertGamPath,
   parseRemovableItems,
   verifyIdsArgs,
   parseIdLabels,
@@ -68,8 +74,24 @@ describe('verifyQuery', () => {
   });
 
   it('collapses whitespace rather than emitting double spaces', () => {
-    const q = verifyQuery({ ...S, protectedSubjects: [], protectInternalSenders: false }, 'lure');
-    expect(q).toBe('lure -in:trash in:anywhere');
+    const q = verifyQuery({ ...S, protectedSubjects: [], protectInternalSenders: false }, '  lure  ');
+    expect(q).not.toMatch(/\s{2}/);
+    expect(q).toMatch(/^lure -subject:/);
+    expect(q).toMatch(/-in:trash in:anywhere$/);
+  });
+
+  /**
+   * protectiveSuffix runs the subjects through protectedSubjectsWithDefaults itself, so a hand-built
+   * GamSettings (one that skipped getSettings) still carries the built-ins, and a pasted curly
+   * quote or zero-width space cannot make the suffix unparseable — which used to refuse every
+   * query sweep with "the responder exclusions built from Settings do not read as plain exclusions".
+   */
+  it('the suffix always carries the built-ins and stays parseable whatever the list holds', () => {
+    const suffix = protectiveSuffix({ ...S, protectedSubjects: ['\u201CHeads Up\u201D from IT', 'Security notice\u200B'] });
+    expect(suffix).toContain('-subject:"[Phish Alert]"');
+    expect(suffix).toContain('-subject:"Heads Up from IT"');
+    expect(suffix).toContain('-subject:"Security notice"');
+    expect(() => assertSweepSafe('subject:"Pension review"', { ...S, protectedSubjects: ['\u201CHeads Up\u201D from IT', 'Security notice\u200B'] })).not.toThrow();
   });
 });
 
@@ -176,6 +198,18 @@ describe('isTransientGamError — retry a blip, not a bug', () => {
   });
 });
 
+describe('assertSweepSafe — the responder exclusions must read as exclusions', () => {
+  const q = 'subject:"Pension review" in:anywhere';
+  it('passes with ordinary Settings, including non-ASCII protected subjects', () => {
+    expect(() => assertSweepSafe(q, S)).not.toThrow();
+    expect(() => assertSweepSafe(q, { ...S, protectedSubjects: [...S.protectedSubjects, 'Don’t open – IT notice'] })).not.toThrow();
+  });
+  it('refuses when a Settings value turns the suffix into something else (S3 review)', () => {
+    expect(() => assertSweepSafe(q, { ...S, domains: { ...S.domains, staff: 'example.org OR' } })).toThrow(/do not read as plain exclusions/);
+    expect(() => assertSweepSafe(q, { ...S, domains: { ...S.domains, staff: '' } })).toThrow(/do not read as plain exclusions/);
+  });
+});
+
 describe('assertSweepSafe — Message-ID', () => {
   it('accepts a single Message-ID — the narrowest query there is', () => {
     // Refused as "too broad" on 2026-09-29 while a BEC sat in one mailbox.
@@ -192,6 +226,182 @@ describe('assertSweepSafe — Message-ID', () => {
   });
   it('still refuses targeting responder traffic, even by Message-ID', () => {
     expect(() => assertSweepSafe('rfc822msgid:abc@x subject:"[Phish Alert]"', S)).toThrow(/protected subject/);
+  });
+});
+
+/**
+ * S3. The old guard was substring tests — "contains a double quote or `subject:`" — so each of
+ * these near-match-all queries passed as narrowed, and a stolen RESPONDER session could sweep a
+ * whole domain with them. Every one must now be refused, and every documented safe form must
+ * still pass.
+ */
+describe('assertSweepSafe — S3 bypasses are refused', () => {
+  const refused: Array<[string, string, RegExp]> = [
+    ['negated quoted phrase', '-"zzqx"', /too broad/],
+    ['negated phrase with in:anywhere', '-"zzqx unlikely phrase" in:anywhere', /too broad/],
+    ['negated subject', '-subject:zzqx', /too broad/],
+    ['negated subject, quoted', '-subject:"zzqx phrase" newer_than:3650d', /too broad/],
+    ['sender plus negated subject', 'from:x@gmail.com -subject:zzqx', /sender only/],
+    ['NOT phrase', 'NOT "Download Transcript Record PDF"', /too broad/],
+    ['dangling minus before a phrase', '- "Download Transcript Record PDF"', /too broad/],
+    ['negated group', '-(subject:"Pension review" newer_than:7d)', /too broad/],
+    ['NOT group', 'NOT (subject:"Pension review")', /too broad/],
+    ['double negation is still negated', '-(-subject:"Pension review")', /too broad/],
+    ['negation inside a subject group', 'subject:(-invoice)', /too broad/],
+    ['empty quotes', '""', /too broad/],
+    ['empty quotes with filters', '"" in:anywhere newer_than:7d', /too broad/],
+    ['punctuation-only phrase', '"..." in:anywhere', /too broad/],
+    ['too-short phrase', '"ab"', /too broad/],
+    ['bare subject:', 'subject:', /subject: has nothing straight after the colon/],
+    ['bare subject: then a filter', 'subject: in:anywhere', /has nothing straight after the colon/],
+    ['empty quoted subject', 'subject:"" newer_than:7d', /too broad/],
+    ['empty subject group', 'subject:() in:anywhere', /too broad/],
+    ['one-letter subject', 'subject:a', /too broad/],
+    ['empty Message-ID', 'rfc822msgid: in:anywhere', /rfc822msgid: has nothing straight after the colon/],
+    ['OR with a broad term', 'subject:invoice OR newer_than:7d', /uses OR/],
+    ['OR after a phrase', '"Download Transcript Record PDF" OR in:anywhere', /uses OR/],
+    ['lower-case or', '"Download Transcript Record PDF" or newer_than:7d', /uses OR/],
+    ['OR inside a group', '("Pension review" OR newer_than:7d)', /uses OR/],
+    ['pipe', 'subject:invoice | newer_than:7d', /uses OR/],
+    ['braces', '{subject:invoice newer_than:7d}', /uses OR/],
+    ['braces after an operator', 'subject:{invoice payroll}', /uses OR/],
+    ['OR inside a subject group', 'subject:(invoice OR payroll)', /uses OR/],
+    ['unterminated quote', '"Download Transcript Record PDF', /unterminated quote/],
+    ['unbalanced parentheses', '("Download Transcript Record PDF" newer_than:7d', /unbalanced/],
+    ['stray close paren', '"Download Transcript Record PDF") newer_than:7d', /unbalanced/],
+    // The old host regex matched anywhere, so a sender at any .com.br domain passed as narrowed.
+    ['sender at a payload-like domain is still sender-only', 'from:someone@shop.com.br', /sender only/],
+    ['empty query', '   ', /too broad/],
+
+    // S3 follow-up (review round 2). Each of these read as "a negated fragment, then a REQUIRED
+    // phrase" and passed; if Gmail carries the - across, each excludes one string and matches
+    // nearly everything. Ambiguity is refused, never resolved in favour of deleting.
+    ['a word running into a phrase', '-a"zzqx yyy"', /touches the text beside it/],
+    ['a non-operator colon word running into a phrase', '-xyz:"zzqx yyy"', /touches/],
+    ['a subject value running into a phrase', '-subject:zz"qx yy"', /touches/],
+    ['a subject value running into a phrase, with a filter', '-subject:x"zzqx" in:anywhere', /touches/],
+    ['an unknown operator running into a phrase', '-foo:"zzqx" in:anywhere', /touches/],
+    ['a bare word running into a phrase', '-foo"zzqx"', /touches/],
+    ['a phrase running into a host word', '-"zzqx"downloaddoc', /touches/],
+    ['a group running into a host word', '-(zzqx)downloaddoc', /touches/],
+    ['an operator with a space before its phrase', '-subject: "zzqx" in:anywhere', /subject: has nothing straight after the colon/],
+    ['from: with a space before its phrase', '-from: "zzqx unlikely" in:anywhere', /from: has nothing/],
+    ['in: with a space before its phrase', '-in: "zzqx"', /in: has nothing/],
+    ['a zero-width space after the minus', '-\u200B"zzqx yyy"', /invisible character \(U\+200B\)/],
+    ['a word joiner after the minus', '-\u2060"zzqx yyy"', /invisible character \(U\+2060\)/],
+    ['a soft hyphen after the minus', '-\u00AD"zzqx yyy"', /invisible character \(U\+00AD\)/],
+    ['a fullwidth OR', 'subject:abc \uFF2F\uFF32 newer_than:7d', /look-alike/],
+    ['a fullwidth pipe', 'subject:abc \uFF5C newer_than:7d', /look-alike/],
+    ['a fullwidth minus', '\uFF0D"zzqx yyy"', /look-alike/],
+    ['a minus sign (U+2212)', '\u2212"zzqx yyy"', /\(U\+2212\), a look-alike/],
+    ['a Unicode hyphen (U+2010)', '\u2010"zzqx yyy"', /look-alike/],
+    ['curly quotes around a negated phrase', '-\u201Czzqx downloaddoc\u201D', /look-alike/],
+    ['AROUND', '-"zzqx" AROUND 1 "abc"', /AROUND/],
+    ['lower-case around', '"Pension review" around 3 "meeting"', /AROUND/]
+  ];
+  it.each(refused)('refuses %s: %s', (_name, query, why) => {
+    expect(() => assertSweepSafe(query, S)).toThrow(why);
+  });
+
+  it('throws UnsafeQueryError with the "Sweep refused:" prefix the job page shows', () => {
+    expect(() => assertSweepSafe('-"zzqx"', S)).toThrow(/^Sweep refused: /);
+    // The worker maps UnsafeQueryError to REFUSED (with an audit row), not ERROR.
+    expect(() => assertSweepSafe('-"zzqx"', S)).toThrow(UnsafeQueryError);
+  });
+});
+
+describe('assertSweepSafe — documented safe forms still pass', () => {
+  const safe: Array<[string, string]> = [
+    ['a Message-ID', 'rfc822msgid:eb44e982-586d-675a-bb99-1061f3ef1c15@gmail.com in:anywhere'],
+    ['a Message-ID with a sender', 'from:x@gmail.com rfc822msgid:abc@gmail.com'],
+    ['a quoted Message-ID', 'rfc822msgid:"<abc.123@mail.example.com>"'],
+    ['a lure phrase', '"Download Transcript Record PDF"'],
+    ['a lure phrase with filters', '"Download Transcript Record PDF" in:anywhere newer_than:30d'],
+    ['a quoted subject with newer_than', 'subject:"Retirement Benefits Meeting" newer_than:7d'],
+    ['a subject in:anywhere', 'subject:"Pension review" in:anywhere'],
+    ['what the query helper builds', 'from:scheduling@example.com subject:"Pension review" newer_than:30d in:anywhere'],
+    ['everything the helper can add', '"Download Transcript Record PDF" subject:"Pension review" from:x@example.com has:attachment newer_than:30d in:anywhere'],
+    ['an unquoted subject word', 'subject:invoice newer_than:7d'],
+    ['a subject group', 'subject:(Pension review) newer_than:7d'],
+    ['a positive group', '("Download Transcript Record PDF" newer_than:7d)'],
+    ['a phrase plus an exclusion', '"Pension review meeting" -subject:"newsletter" -from:noreply@example.com'],
+    ['OR inside a quoted phrase is literal text', '"Update your Phone OR Email" in:anywhere'],
+    ['a pipe inside a quoted phrase is literal text', '"Invoice | Payment due" in:anywhere'],
+    ['an exact-word marker', '+"Download Transcript Record PDF"'],
+    ['a payload host as a bare word', 'downloaddocc.com in:anywhere'],
+    ['a payload URL', 'https://example.lovable.app/login in:anywhere'],
+    ['AND is just AND', 'subject:"Pension review" AND newer_than:7d'],
+    // Inside a quoted phrase a dash, bar or accented letter is lure text, not syntax.
+    ['non-ASCII lure text inside a phrase', '"Café réunion – 2026 | Señor" in:anywhere'],
+    ['a phrase closing a group', '(subject:"Pension review") in:anywhere'],
+    ['tabs and newlines between terms', 'subject:"Pension review"\tin:anywhere\nnewer_than:7d']
+  ];
+  it.each(safe)('accepts %s: %s', (_name, query) => {
+    expect(() => assertSweepSafe(query, S)).not.toThrow();
+  });
+});
+
+describe('assertSweepSafe — protected subjects cannot be removed from Settings', () => {
+  it('refuses a built-in protected subject even when Settings lists none', () => {
+    // Emptying "Never sweep these subjects" used to drop [Phish Alert] from the check.
+    expect(() => assertSweepSafe('subject:"[Phish Alert] Pension review"', { ...S, protectedSubjects: [] })).toThrow(/protected subject "\[Phish Alert\]"/);
+  });
+  it('still honours a subject Settings adds', () => {
+    expect(() => assertSweepSafe('subject:"Security Notice from IT"', { ...S, protectedSubjects: ['Security Notice'] })).toThrow(/protected subject "Security Notice"/);
+  });
+});
+
+/**
+ * S3 follow-up: the mailbox ceiling was measured on the scope, but the sweep re-ran the query
+ * domain-wide (`domains_ns`). A query sweep is now pointed at the scope's mailboxes, so GAM cannot
+ * act in a mailbox the scope did not find, however much matching mail arrives afterwards.
+ */
+describe('sweepTargetArgs / sweepArgs / runSweepInMailboxes — a sweep reaches only what its scope measured', () => {
+  const caps = { maxMailboxes: 500 };
+
+  it('names the mailboxes, deduplicated and lower-cased — never a domain', () => {
+    expect(sweepTargetArgs(['A@Example.org', 'b@example.org', 'a@example.org'], caps)).toEqual(['users', 'a@example.org,b@example.org']);
+  });
+
+  it('refuses an empty list rather than falling back to anything wider', () => {
+    expect(() => sweepTargetArgs([], caps)).toThrow(/no mailbox/);
+    expect(() => sweepTargetArgs(['', '  '], caps)).toThrow(UnsafeQueryError);
+  });
+
+  it('re-checks the mailbox ceiling at the call that builds the command', () => {
+    const many = Array.from({ length: 501 }, (_, i) => `user${i}@example.org`);
+    expect(() => sweepTargetArgs(many, caps)).toThrow(/501 mailboxes is over the 500/);
+    expect(sweepTargetArgs(many.slice(0, 500), caps)[1].split(',')).toHaveLength(500);
+  });
+
+  it('refuses an entry that is not one address — a comma or space would make it two users', () => {
+    expect(() => sweepTargetArgs(['a@example.org,b@example.org'], caps)).toThrow(/not a mailbox address/);
+    expect(() => sweepTargetArgs(['a@example.org b@example.org'], caps)).toThrow(/not a mailbox address/);
+    expect(() => sweepTargetArgs(['example.org'], caps)).toThrow(/not a mailbox address/);
+  });
+
+  it('builds a trash (never delete) in the named users, with the protective suffix and a clamped max_to_trash', () => {
+    const args = sweepArgs({ ...S, maxToTrashPerMailbox: 0 }, ['a@example.org', 'b@example.org'], 'subject:"Pension review"');
+    expect(args.slice(0, 2)).toEqual(['users', 'a@example.org,b@example.org']);
+    expect(args).not.toContain('domains_ns');
+    expect(args).not.toContain('delete');
+    expect(args).toContain('trash');
+    expect(args[args.indexOf('query') + 1]).toMatch(/^subject:"Pension review" -from:example\.org -subject:"\[Phish Alert\]"/);
+    // 0 is "no limit" to GAM: clamped to the ceiling even when GamSettings was built by hand.
+    expect(args.slice(-2)).toEqual(['max_to_trash', '50']);
+    expect(sweepArgs({ ...S, maxToTrashPerMailbox: 9999 }, ['a@example.org'], 'subject:"x y z"').slice(-1)).toEqual(['50']);
+  });
+
+  it('runSweepInMailboxes checks the destructive gate, then the query, then the targets — all before GAM', () => {
+    vi.stubEnv('WARDEN_ALLOW_DESTRUCTIVE', '');
+    try {
+      expect(() => runSweepInMailboxes(S, ['a@example.org'], 'subject:"Pension review"', 'j1')).toThrow(DestructiveDisabledError);
+      vi.stubEnv('WARDEN_ALLOW_DESTRUCTIVE', '1');
+      expect(() => runSweepInMailboxes(S, ['a@example.org'], '-"zzqx"', 'j1')).toThrow(/too broad/);
+      expect(() => runSweepInMailboxes(S, [], 'subject:"Pension review"', 'j1')).toThrow(/no mailbox/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 
@@ -257,15 +467,30 @@ describe('gamPathReason (GAM binary path guard)', () => {
     expect(gamPathReason('/usr/local/bin/gam')).toBeNull();
   });
 
-  it('rejects relative paths, whitespace, and temp/user-writable locations', () => {
+  it('is the exec-path allow-list: relative paths, whitespace, other programs and other directories are refused', () => {
     expect(gamPathReason('gam')).toMatch(/absolute/);
     expect(gamPathReason('relative/gam')).toMatch(/absolute/);
-    expect(gamPathReason('/tmp/evil')).toMatch(/temporary or user-writable/);
-    expect(gamPathReason('/var/tmp/x')).toMatch(/temporary or user-writable/);
-    expect(gamPathReason('/var/lib/warden/.gam/evil')).toMatch(/temporary or user-writable/);
-    expect(gamPathReason('/home/admin/gam')).toMatch(/temporary or user-writable/);
+    // Not named gam: refused on the file name before the directory is even looked at.
+    expect(gamPathReason('/tmp/evil')).toMatch(/must name the gam/);
+    expect(gamPathReason('/var/tmp/x')).toMatch(/must name the gam/);
+    expect(gamPathReason('/var/lib/warden/.gam/evil')).toMatch(/must name the gam/);
+    expect(gamPathReason('/bin/bash')).toMatch(/must name the gam/);
+    // Named gam, but outside an install directory.
+    expect(gamPathReason('/home/admin/gam')).toMatch(/install directory/);
+    expect(gamPathReason('/tmp/gam')).toMatch(/install directory/);
+    expect(gamPathReason('/var/lib/warden/.gam/gam')).toMatch(/install directory/);
+    // What the old prefix denylist passed (S8): refused, not resolved.
+    expect(gamPathReason('/opt/../tmp/gam')).toMatch(/plain absolute path/);
+    expect(gamPathReason('//tmp/gam')).toMatch(/plain absolute path/);
     expect(gamPathReason('/opt/gam7/gam x')).toMatch(/whitespace/);
     expect(gamPathReason('')).toMatch(/not set/);
+  });
+  it('agrees with assertGamPath, which every spawn calls', () => {
+    for (const p of ['/opt/gam7/gam', '/usr/bin/gam', '/bin/bash', '/tmp/gam', '//tmp/gam', 'gam', '']) {
+      const why = gamPathReason(p);
+      if (why) expect(() => assertGamPath(p)).toThrow(why);
+      else expect(() => assertGamPath(p)).not.toThrow();
+    }
   });
 });
 

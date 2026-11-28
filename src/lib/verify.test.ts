@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  codeFromSubject, qualifiesForVerify, parseReplyDecision, hiddenVerdict, verifyVerdict,
+  codeFromSubject, qualifiesForVerify, parseReplyDecision, hiddenVerdict, verifyVerdict, verifyReviewReason, clearEmailState,
   checkSchedule, nextCheckDue, pastLastCheck, renderVerifyEmail, replyTopText, isPersonReply,
   parseBuildingMap, buildingAdminFor, duringSchoolHours
 } from './verify';
@@ -104,6 +104,32 @@ describe('staff verification', () => {
     expect(verifyVerdict({ ...base, scanFindings: 2 })).toBe('ALARM');
     // A bad signal wins over a YES reply (confirmed, but persistence was found).
     expect(verifyVerdict({ ...base, decided: 'CONFIRMED_YES', scanFindings: 1 })).toBe('ALARM');
+  });
+
+  /**
+   * Review finding: messageLabels began THROWING on a GAM failure, and the catch only recorded a
+   * check — the verdict never heard it, so no reply + a clean scan closed as CLEAR (all-clear email
+   * saying the email was "left in the inbox", flag auto-closed BENIGN) over a read that failed.
+   */
+  it('a check that could not be read makes a no-reply close REVIEW, never CLEAR', () => {
+    const base = { decided: null, hideFilter: false, scanFindings: 0, scanOk: true } as const;
+    expect(verifyVerdict({ ...base, unchecked: ['the verification email in their mailbox'] })).toBe('REVIEW');
+    expect(verifyVerdict({ ...base, unchecked: ['the reply mailbox'] })).toBe('REVIEW');
+    expect(verifyVerdict({ ...base, unchecked: [] })).toBe('CLEAR');
+    // A person's own YES still stands, and an alarm still wins.
+    expect(verifyVerdict({ ...base, decided: 'CONFIRMED_YES', unchecked: ['their mail filters'] })).toBe('CLEAR');
+    expect(verifyVerdict({ ...base, scanFindings: 1, unchecked: ['their mail filters'] })).toBe('ALARM');
+  });
+
+  it('says which checks could not be read, and never claims a mailbox state it did not read', () => {
+    expect(verifyReviewReason({ scanOk: true, unchecked: ['the verification email in their mailbox'] }))
+      .toBe('Nobody confirmed this sign-in and the verification email in their mailbox could not be checked, so it could not be cleared automatically.');
+    expect(verifyReviewReason({ scanOk: false, unchecked: ['the reply mailbox', 'their mail filters'] }))
+      .toMatch(/the reply mailbox, their mail filters and the account scan could not be checked/);
+    expect(verifyReviewReason({ scanOk: false })).toMatch(/the account scan could not be checked/);
+    expect(clearEmailState('still in the inbox, read', null)).toBe('still in the inbox, read');
+    expect(clearEmailState(null, 'CONFIRMED_YES')).toBe('confirmed by the reply');
+    expect(clearEmailState(null, null)).toBe('could not be read');
   });
 
   it('fills the branding placeholders, with {org} falling back to the sender name', () => {

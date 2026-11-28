@@ -18,7 +18,13 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   const settings = await getSettings(prisma).catch(() => null);
   const theme = resolveTheme(settings?.theme);
   const brand = settings?.branding ?? { productName: 'Warden', tagline: 'incident response', orgName: '', senderName: '' };
-  const user = await currentUser();
+  const signedIn = await currentUser();
+  // An account that must replace an admin-issued password can reach only /password and sign out
+  // (currentUser redirects everything else, and /api/* answers 401). So the layout shows it no
+  // queues, counts or banners it cannot act on, and no alert sound: the pulse poll would get 401
+  // and report the console as signed out.
+  const restricted = !!signedIn?.mustChangePassword;
+  const user = restricted ? null : signedIn;
   const setupDone = user ? await isSetupComplete(prisma).catch(() => true) : true;
 
   // A one-line, admin-only banner when a newer Warden has shipped. Reads the cached result of
@@ -167,6 +173,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         )}
         <div className="flex min-h-screen">
           {user && <Nav role={user.role} displayName={user.displayName} counts={counts} brandName={brand.productName} tagline={brand.tagline} />}
+          {restricted && signedIn && (
+            <Nav role={signedIn.role} displayName={signedIn.displayName} brandName={brand.productName} tagline={brand.tagline} restricted />
+          )}
           <main className="flex-1 overflow-x-hidden p-6">{children}</main>
         </div>
         {user && <AlertSound />}

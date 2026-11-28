@@ -61,15 +61,23 @@ export async function run(): Promise<string> {
       const line = scan.findings.length
         ? `${MARKER} FOUND: ${scan.findings.join('; ')}`
         : `${MARKER} clean${scan.ok ? '' : ' (incomplete)'}`;
+      // The scan above can take minutes, and the flag was read before it started. Two writes, so
+      // nothing a person did in the meantime is overwritten (S7 review):
+      //  - the notes are re-read now and appended to, not rebuilt from the stale copy;
+      //  - the state moves only if the flag is STILL NEW. Persistence on a flagged account is no
+      //    longer just "new", so it is pulled into the queue a responder is working — but a flag
+      //    someone confirmed (or picked up) while the scan ran keeps their verdict. The old single
+      //    unconditional write put a CONFIRMED_COMPROMISE back to INVESTIGATING, where any role
+      //    could clear it and retention then deleted it.
+      const fresh = await prisma.wardenRiskFlag.findUnique({ where: { id: f.id }, select: { notes: true } });
+      if (!fresh) continue; // deleted while scanning (retention): nothing to annotate
       await prisma.wardenRiskFlag.update({
         where: { id: f.id },
-        data: {
-          notes: `${f.notes ? f.notes + ' | ' : ''}${line}`,
-          // Persistence on a flagged account is no longer just "new" — pull it into the queue
-          // a responder is working, but never auto-close it as benign.
-          ...(scan.findings.length ? { state: 'INVESTIGATING' } : {})
-        }
+        data: { notes: `${fresh.notes ? fresh.notes + ' | ' : ''}${line}` }
       });
+      if (scan.findings.length) {
+        await prisma.wardenRiskFlag.updateMany({ where: { id: f.id, state: 'NEW' }, data: { state: 'INVESTIGATING' } });
+      }
       await prisma.wardenAudit.create({
         data: {
           operator: 'system:flagscan',
@@ -93,7 +101,7 @@ export async function run(): Promise<string> {
       title: `${found.length} flagged account${found.length === 1 ? '' : 's'} show takeover persistence`,
       lede:
         'The auto-scan of newly-flagged sign-ins found forwarding, delegates or mail-capable OAuth grants — ' +
-        'persistence that survives a password reset. These flags were moved to INVESTIGATING.',
+        'persistence that survives a password reset. Flags still NEW were moved to INVESTIGATING; one a person had already picked up or confirmed keeps its verdict.',
       blocks: [
         {
           items: found.map((x) => ({

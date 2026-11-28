@@ -17,6 +17,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { assertGamPath } from './gam';
 import {
   buildBaseline,
   assessRisk,
@@ -110,6 +111,9 @@ export async function fetchLoginEvents(
   since: Date,
   domains: string | string[]
 ): Promise<RawLoginEvent[]> {
+  // gamPath is an ADMIN-editable setting: refuse anything but the installed GAM before spawning
+  // it (and before making a temp dir there is nothing to put in). A throw fails the scan loudly.
+  assertGamPath(gamPath);
   const suffixes = (Array.isArray(domains) ? domains : [domains])
     .filter(Boolean)
     .map((d) => `@${d.toLowerCase()}`);

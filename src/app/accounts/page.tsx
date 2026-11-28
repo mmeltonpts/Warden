@@ -1,6 +1,8 @@
 import { redirect } from 'next/navigation';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { getSettings } from '@/lib/settings';
+import { checkTarget, MAX_MAILBOX_LENGTH } from '@/lib/response-actions';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,16 +28,25 @@ export default async function AccountsPage({
     include: { operator: { select: { email: true } } }
   });
 
+  /**
+   * Any role may run a check: it is read-only, and analysts are the ones triaging. But the
+   * address must be one of the district's own (exact domain match, length-capped). This used to
+   * accept anything containing an @ — including a Workspace admin's address in another domain —
+   * and the job it made is what the response panel acts on (finding S1). Settings are read
+   * here, inside the action, never closed over from the page (finding S2).
+   */
   async function check(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const raw = String(formData.get('user') ?? '').trim().toLowerCase();
-    if (!raw.includes('@')) redirect('/accounts?error=email');
+    const cur = await getSettings(prisma);
+    const t = checkTarget(formData.get('user'), cur.domains);
+    if (!t.ok) redirect(`/accounts?error=${t.error}`);
     const job = await prisma.wardenJob.create({
       data: {
-        kind: 'ACCOUNT_CHECK', operatorId: u.id, domainKey: 'staff',
-        argsJson: JSON.stringify({ user: raw }), query: raw
+        // The domain it actually matched, so the job page names the right population.
+        kind: 'ACCOUNT_CHECK', operatorId: u.id, domainKey: t.domainKey,
+        argsJson: JSON.stringify({ user: t.mailbox }), query: t.mailbox
       }
     });
     redirect(`/jobs/${job.id}`);
@@ -58,6 +69,21 @@ export default async function AccountsPage({
           </strong>
         </div>
       )}
+      {error === 'long' && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">
+            Nothing was run &mdash; that is longer than any real address ({MAX_MAILBOX_LENGTH} characters).
+          </strong>
+        </div>
+      )}
+      {error === 'domain' && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">
+            Nothing was run &mdash; that address is not in a configured staff or student domain. This
+            console only checks the district&rsquo;s own mailboxes.
+          </strong>
+        </div>
+      )}
 
       <form action={check} className="card flex items-end gap-3">
         <label className="flex-1 text-sm">
@@ -65,6 +91,7 @@ export default async function AccountsPage({
           <input
             name="user"
             required
+            maxLength={MAX_MAILBOX_LENGTH}
             defaultValue={prefill ?? ''}
             placeholder="someone@your-district.org"
             className="w-full rounded border bg-bg-elevated px-3 py-1.5 text-sm mono"

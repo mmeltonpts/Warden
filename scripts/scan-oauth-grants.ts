@@ -11,6 +11,7 @@
 import { spawn } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
+import { assertGamPath } from '../src/lib/gam';
 import { parseGrantEvents, selectGrantFlags, type GrantAllow } from '../src/lib/oauth-grants';
 import { sendMail, grantDigest } from '../src/lib/mailer';
 import { errText } from '../src/lib/errors';
@@ -39,6 +40,8 @@ export async function run() {
   // fetched. stderr is ignored (never left as an unread pipe), and a non-zero exit THROWS, so
   // a failed fetch can never masquerade as a clean window (the empty-vs-failed trap).
   const csv = await new Promise<string>((resolve, reject) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS, like a non-zero exit.
+    assertGamPath(s.gamPath);
     const chunks: Buffer[] = [];
     const child = spawn(
       s.gamPath,

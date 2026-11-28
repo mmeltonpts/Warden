@@ -4,19 +4,59 @@ import { revalidatePath } from 'next/cache';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings, getSettingsForDisplay, saveSettings, destructiveAllowed } from '@/lib/settings';
-import { SECTIONS, BLURB, fieldsIn, patchFromForm, applyImageFields } from '@/lib/settings-form';
+import {
+  SECTIONS, BLURB, fieldsIn, patchFromForm, applyImageFields, programSettingsProblem, domainSettingsProblem
+} from '@/lib/settings-form';
 import { SettingsFields } from '@/components/SettingsFields';
 import { TestSoundButton } from '@/components/AlertSound';
 import { falconHealth } from '@/lib/crowdstrike';
 import { ShieldOff, Lock } from 'lucide-react';
 import { HOST_CMD } from '@/lib/runtime';
+import { staffDomainChangeReason } from '@/lib/sweep-gate';
 
 export const dynamic = 'force-dynamic';
+
+/**
+ * What a refused save says, keyed by the short code the action redirects with. Only these fixed
+ * strings are ever rendered: a reason carried in the URL could be any text a crafted link chose.
+ */
+const PROGERR: Record<string, string> = {
+  gam:
+    'The GAM path is not one Warden will run. It must be an absolute, canonical path (no "..", "." or ' +
+    'repeated slashes, no spaces) to a program named gam inside /opt, /usr/bin, /usr/local/bin or ' +
+    '/usr/local/lib — for example /opt/gam7/gam.',
+  ai:
+    'The AI program is not one Warden will run. It must be a bare claude or codex, or an absolute, ' +
+    'canonical path to one inside /usr/bin, /usr/local/bin, /usr/local/lib, /opt, /app/node_modules/.bin ' +
+    'or /var/lib/warden/.local/bin.',
+  domain:
+    'A domain must be a plain domain name such as example.org — letters, digits, hyphens and dots ' +
+    'only, no spaces.',
+  domainlock:
+    'The staff domain is locked once it is set: "Never sweep internal senders" keys on it, so changing ' +
+    'it would unprotect internal mail without the host lock. To change it, set ' +
+    'WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1 on the host (the same place as WARDEN_ALLOW_DESTRUCTIVE), ' +
+    'restart, change it here, then remove that setting again.',
+  unknown: 'The values on this tab were refused.'
+};
+const LOGOERR: Record<string, string> = {
+  size: 'The image is over the size limit. Use a smaller PNG.',
+  type: 'That image type is not supported. Use PNG, JPEG, GIF or WebP.',
+  upload: 'The upload could not be read.'
+};
+
+/**
+ * The fixed text for a code, or `fallback`. Own keys only: `PROGERR['__proto__']` is
+ * Object.prototype, which React refuses to render, so `/settings?progerr=__proto__` broke the page.
+ */
+function codeText(map: Record<string, string>, code: unknown, fallback: string): string {
+  return typeof code === 'string' && Object.prototype.hasOwnProperty.call(map, code) ? map[code] : fallback;
+}
 
 export default async function SettingsPage({
   searchParams
 }: {
-  searchParams: Promise<{ tab?: string; saved?: string; test?: string; logoerr?: string }>;
+  searchParams: Promise<{ tab?: string; saved?: string; test?: string; logoerr?: string; progerr?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
@@ -24,7 +64,7 @@ export default async function SettingsPage({
     return <div className="card text-sm">Settings require the ADMIN role.</div>;
   }
 
-  const { tab, saved, test, logoerr } = await searchParams;
+  const { tab, saved, test, logoerr, progerr } = await searchParams;
   const active = tab && SECTIONS.includes(tab) ? tab : SECTIONS[0];
 
   const s = (await getSettingsForDisplay(prisma)) as unknown as Record<string, unknown>;
@@ -40,13 +80,24 @@ export default async function SettingsPage({
     const u = await currentUser();
     if (!u || u.role !== 'ADMIN') redirect('/login');
     const which = String(formData.get('__section') ?? '');
+    const back = (param: string, code: string) =>
+      `/settings?tab=${encodeURIComponent(which)}&${param}=${encodeURIComponent(code)}`;
 
+    // Refusals travel as a short code, and the page renders the text for it (PROGERR / LOGOERR).
+    // The reason itself used to ride in the URL and was printed under "Not saved.", so a crafted
+    // link could put any instructions inside this page's own error box, aimed at an ADMIN.
     const next = patchFromForm(which, formData);
+    if (programSettingsProblem(next)) {
+      redirect(back('progerr', programSettingsProblem({ gamPath: next.gamPath }) ? 'gam' : 'ai'));
+    }
+    const cur = await getSettings(prisma);
+    if (domainSettingsProblem(next, cur.domains)) redirect(back('progerr', 'domain'));
+    if (staffDomainChangeReason(next, cur.domains.staff)) redirect(back('progerr', 'domainlock'));
     try {
       await applyImageFields(which, formData, next);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'upload failed';
-      redirect(`/settings?tab=${encodeURIComponent(which)}&logoerr=${encodeURIComponent(msg)}`);
+      const msg = e instanceof Error ? e.message : '';
+      redirect(back('logoerr', /limit is/.test(msg) ? 'size' : /Unsupported image type/.test(msg) ? 'type' : 'upload'));
     }
     await saveSettings(prisma, next as never, u.email);
     redirect(`/settings?tab=${encodeURIComponent(which)}&saved=1`);
@@ -91,9 +142,15 @@ export default async function SettingsPage({
         </div>
       )}
 
+      {progerr && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.4)' }}>
+          <strong className="text-danger">Not saved.</strong> {codeText(PROGERR, progerr, PROGERR.unknown)} Nothing on this tab was changed.
+        </div>
+      )}
+
       {logoerr && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.4)' }}>
-          <strong className="text-danger">Logo not saved.</strong> {logoerr} Nothing else on this tab was changed either.
+          <strong className="text-danger">Logo not saved.</strong> {codeText(LOGOERR, logoerr, LOGOERR.upload)} Nothing else on this tab was changed either.
         </div>
       )}
 

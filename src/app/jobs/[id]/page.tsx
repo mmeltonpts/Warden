@@ -9,10 +9,18 @@ import { assertSweepSafe, protectiveSuffix, UnsafeQueryError, parseAccountCheck,
 import { ShieldAlert, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { RESPONSE_ACTIONS, isResponseAction, isRemoveKind, type ResponseAction, type RemoveKind } from '@/lib/response-actions';
-import { runUserAction, runRemoveAction, userSuspended } from '@/lib/user-actions';
+import {
+  RESPONSE_ACTIONS, isResponseAction, isRemoveKind, responseRoleAllowed, bindResponseTarget,
+  removalTargetFound, accountCheckMailbox, mailboxDomainKey, checkTarget, MAX_MAILBOX_LENGTH,
+  type RemoveKind
+} from '@/lib/response-actions';
+import { runUserAction, runRemoveAction, userSuspended, workspaceAdminRefusal } from '@/lib/user-actions';
+import { errText } from '@/lib/errors';
 import { holdOnce, takeOnce } from '@/lib/onetime';
-import { sweepPrerequisiteReason, protectedFindingReason } from '@/lib/sweep-gate';
+import {
+  sweepPrerequisiteReason, protectedFindingReason, scopeShape, sweepLimits, sweepTargetMailboxes,
+  unprotectedBuiltInSubjects, SWEEP_QUEUE_GRACE_MIN
+} from '@/lib/sweep-gate';
 import { ConfirmAction } from '@/components/ConfirmAction';
 import { Live } from './Live';
 import { HOST_CMD } from '@/lib/runtime';
@@ -38,6 +46,29 @@ export const dynamic = 'force-dynamic';
 const ERRORS: Record<string, string> = {
   respconfirm: 'Nothing was done. The confirmation text did not match the mailbox exactly.',
   respforbidden: 'Nothing was done. Response actions require the RESPONDER or ADMIN role.',
+  respadminonly:
+    'Nothing was done. That action is ADMIN-only. A password reset hands whoever runs it a ' +
+    'working password for someone else’s account, and an un-suspend restores access that may ' +
+    'have been cut off to contain a takeover. Sign-out, revoke and suspend evict an attacker ' +
+    'without either; ask an ADMIN for the rest.',
+  respjob:
+    'Nothing was done. Account actions run only from a finished account check, against the ' +
+    'mailbox that check was about.',
+  respdomain:
+    'Nothing was done. That mailbox is not in a configured staff or student domain, so this ' +
+    'console will not act on it.',
+  respaudit:
+    'Nothing was done. The audit log could not be written, and an account action is never ' +
+    'taken without its audit record. Try again; if it persists, check the database.',
+  resptarget:
+    'Nothing was done. That item is not one this account check found. Re-run the check and ' +
+    'remove it from the fresh result.',
+  resplog:
+    'Nothing was done. This check’s output could not be read, so Warden cannot confirm what it ' +
+    'found. Re-run the account check and act from the fresh result.',
+  retrydomain:
+    'Nothing was queued. That account check is for an address outside the configured staff and ' +
+    'student domains, and checks are only run on the district’s own accounts.',
   badaction: 'Nothing was done. Unknown action.',
   confirm:
     'Not swept. The confirmation must be exactly SWEEP — upper case, no spaces. Nothing was ' +
@@ -52,8 +83,9 @@ const ERRORS: Record<string, string> = {
   nopick: 'Nothing was done. No messages were selected.',
   reason: 'Nothing was done. A reason is required so the audit records why these were removed.',
   prereq:
-    'Nothing was done. A sweep is created only from a completed scope with findings, and this ' +
-    'job is not one. Re-run the scope and pass the preview gate again.',
+    'Nothing was done. A sweep is created only from a completed scope with findings that ' +
+    'finished recently and fits the per-sweep ceilings, and this job is not one. The reason is ' +
+    'shown beside the sweep control below. Re-run the scope and pass the preview gate again.',
   allprotected:
     'Nothing was done. Every selected message is protected — a responder report or an internal ' +
     'sender — and those are never trashed.',
@@ -85,27 +117,35 @@ export default async function JobPage({
   });
   if (!job) notFound();
 
-  const [stats, senders, sample] = await Promise.all([
-    prisma.wardenFinding.aggregate({ where: { jobId: id }, _count: true }),
+  // The counts, sender table and sample leave out rows that look like Warden's own notifications
+  // (ownTraffic): those quote the lure's subject and used to bury the real copies. They are still
+  // stored, and still reach the sweep's mailbox list and the pick list below, because "looks like
+  // Warden's" is read from fields the sender writes (S3 review).
+  const counted = { jobId: id, ownTraffic: false };
+  const [stats, senders, sample, ownCount] = await Promise.all([
+    prisma.wardenFinding.aggregate({ where: counted, _count: true }),
     prisma.wardenFinding.groupBy({
-      by: ['sender'], where: { jobId: id }, _count: true,
+      by: ['sender'], where: counted, _count: true,
       orderBy: { _count: { sender: 'desc' } }, take: 20
     }),
-    prisma.wardenFinding.findMany({ where: { jobId: id }, take: 10 })
+    prisma.wardenFinding.findMany({ where: counted, take: 10 }),
+    prisma.wardenFinding.count({ where: { jobId: id, ownTraffic: true } })
   ]);
   const mailboxes = await prisma.wardenFinding
-    .findMany({ where: { jobId: id }, select: { mailbox: true }, distinct: ['mailbox'] })
+    .findMany({ where: counted, select: { mailbox: true }, distinct: ['mailbox'] })
     .then((r) => r.length);
+  // Every stored row, own-traffic included: what the sweep gate and the pick list work from.
+  const allFindings = stats._count + ownCount;
 
   // The hand-picked containment list: every finding with a real mailbox and Gmail id, so the
   // operator can tick exact messages instead of crafting a query. Capped — a selection of
   // hundreds is a query's job, not a checkbox's.
   const PICK_CAP = 500;
   const pickable =
-    job.kind === 'SCOPE' && job.status === 'DONE' && stats._count > 0
+    job.kind === 'SCOPE' && job.status === 'DONE' && allFindings > 0
       ? await prisma.wardenFinding.findMany({
           where: { jobId: id, msgId: { not: null }, mailbox: { not: null } },
-          select: { id: true, mailbox: true, sender: true, subject: true, dateHdr: true },
+          select: { id: true, mailbox: true, sender: true, subject: true, dateHdr: true, ownTraffic: true },
           orderBy: [{ mailbox: 'asc' }, { dateHdr: 'desc' }],
           take: PICK_CAP + 1
         })
@@ -133,21 +173,49 @@ export default async function JobPage({
         })
       : 0;
 
+  // Two gates, kept apart on purpose. The HOST gate (WARDEN_ALLOW_DESTRUCTIVE) closes both the
+  // query sweep and the hand-picked path. The QUERY gate — assertSweepSafe, which refuses any OR,
+  // AROUND, look-alike or invisible characters, a trailing -/NOT and more — binds only the query
+  // sweep: the hand-picked path acts on fixed finding ids, never runs the query, and neither its
+  // action nor the worker's id path calls assertSweepSafe. Hiding the pick list whenever the query
+  // was refused left a finished 15-minute scope of `subject:"A" OR subject:"B"` with no
+  // containment path at all (review finding).
+  const destructiveBlocked = destructiveAllowed()
+    ? null
+    : 'Destructive operations are disabled on this host. Sweeps are refused until ' +
+      `${HOST_CMD.gateWhere} is set to 1 and the service restarted.`;
   // Would this query be accepted as a sweep? Compute it now so the operator sees the
   // refusal reason BEFORE clicking, not after.
-  let sweepBlocked: string | null = null;
+  let queryBlocked: string | null = null;
   if (job.query) {
     try {
       assertSweepSafe(job.query, s);
     } catch (e) {
-      sweepBlocked = e instanceof UnsafeQueryError ? e.message : String(e);
+      queryBlocked = e instanceof UnsafeQueryError ? e.message : String(e);
     }
   }
-  if (!destructiveAllowed()) {
-    sweepBlocked =
-      'Destructive operations are disabled on this host. Sweeps are refused until ' +
-      `${HOST_CMD.gateWhere} is set to 1 and the service restarted.`;
-  }
+  const sweepBlocked = destructiveBlocked ?? queryBlocked;
+
+  // The scope-age window and the per-sweep ceilings, measured exactly as createSweep and the
+  // worker measure them, so the refusal is on screen before anyone types SWEEP. Like the query
+  // gate, they bind only the QUERY sweep. The hand-picked path acts on fixed ids (capped at 500),
+  // which cannot widen into new mail, so it stays available when a scope is too old or too wide.
+  const limits = sweepLimits(s);
+  const scopeGate =
+    job.kind === 'SCOPE' && job.status === 'DONE' && allFindings > 0
+      ? await prisma.wardenFinding
+          .findMany({ where: { jobId: id }, select: { mailbox: true, sender: true, subject: true } })
+          .then((rows) => ({
+            why: sweepPrerequisiteReason(job, rows.length, scopeShape(rows, s), limits),
+            reach: sweepTargetMailboxes(rows, s).length
+          }))
+      : null;
+  const querySweepBlocked = sweepBlocked ?? (scopeGate?.why ? `Sweep refused: ${scopeGate.why}` : null);
+  // Whether the pick list has anything a responder could actually tick.
+  const pickOpen = pickRows.some((m) => !protectedFindingReason(m, s));
+  const liftedSubjects = unprotectedBuiltInSubjects(s);
+  const sweepWindowCloses =
+    job.finishedAt ? new Date(job.finishedAt.getTime() + limits.maxScopeAgeMinutes * 60_000) : null;
 
   async function createSweep(formData: FormData) {
     'use server';
@@ -163,10 +231,20 @@ export default async function JobPage({
     if (!destructiveAllowed()) redirect(`/jobs/${id}?error=destructive`);
 
     // The gate the form rendering applies, as a server-side rule: a completed SCOPE with
-    // findings. The worker re-checks the query and the destructive gate at execution time.
+    // findings, young enough (scope-age window) and narrow enough (per-sweep ceilings) — the
+    // shape is what makes those two apply. The worker re-checks all of it, plus the query and
+    // the destructive gate, at execution time; this refusal just comes before a job exists.
+    // Settings are read here, never closed over from the page (finding S2).
     const parent = await prisma.wardenJob.findUnique({ where: { id } });
-    const total = await prisma.wardenFinding.count({ where: { jobId: id } });
-    if (sweepPrerequisiteReason(parent, total)) redirect(`/jobs/${id}?error=prereq`);
+    const cur = await getSettings(prisma);
+    const measured = await prisma.wardenFinding.findMany({
+      where: { jobId: id },
+      select: { mailbox: true, sender: true, subject: true }
+    });
+    const why = sweepPrerequisiteReason(parent, measured.length, scopeShape(measured, cur), sweepLimits(cur));
+    // The reason itself is not carried in the URL (a link could then put any text on this
+    // page); the render path computes the same reason and shows it beside the Sweep control.
+    if (why) redirect(`/jobs/${id}?error=prereq`);
     if (!parent?.query) redirect(`/jobs/${id}`);
 
     const sweep = await prisma.wardenJob.create({
@@ -278,13 +356,27 @@ export default async function JobPage({
     if (!parent) redirect('/jobs');
     if (parent.kind === 'SWEEP') redirect(`/jobs/${id}?error=nosweepretry`);
 
+    // Settings are read HERE, never closed over from the page (finding S2). An inline server
+    // action that references `s` — even `s.domains[x]` — makes Next serialise the whole
+    // decrypted settings object, secrets included, into every rendered form as a bound arg.
+    const cur = await getSettings(prisma);
+
+    // An account check gets the same rule as /accounts: the district's own accounts only, exact
+    // domain match. A retry used to copy the old row verbatim, so any role could re-run a check
+    // made before that rule existed (or from a path without it) against an outside address. The
+    // new job is rebuilt from the validated mailbox, never copied.
+    let carried = { domainKey: parent.domainKey, query: parent.query, argsJson: parent.argsJson };
+    if (parent.kind === 'ACCOUNT_CHECK') {
+      const t = checkTarget(accountCheckMailbox(parent), cur.domains);
+      if (!t.ok) redirect(`/jobs/${id}?error=retrydomain`);
+      carried = { domainKey: t.domainKey, query: t.mailbox, argsJson: JSON.stringify({ user: t.mailbox }) };
+    }
+
     const again = await prisma.wardenJob.create({
       data: {
         kind: parent.kind,
         operatorId: u.id,
-        domainKey: parent.domainKey,
-        query: parent.query,
-        argsJson: parent.argsJson,
+        ...carried,
         // Keep a VERIFY attached to the sweep it verifies, so the chain stays readable.
         parentId: parent.kind === 'VERIFY' ? parent.parentId : null
       }
@@ -293,11 +385,11 @@ export default async function JobPage({
       data: {
         operator: u.email,
         action: 'job_rerun',
-        target: s.domains[parent.domainKey] ?? parent.domainKey,
+        target: cur.domains[parent.domainKey] ?? parent.domainKey,
         query: parent.query,
         detail: `re-ran ${parent.kind} ${parent.id} as ${again.id}`
       }
-    }).catch(() => undefined);
+    }).catch((e) => console.error(`[warden] audit of job_rerun ${again.id} failed: ${errText(e)}`));
 
     revalidatePath('/jobs');
     redirect(`/jobs/${again.id}`);
@@ -305,34 +397,65 @@ export default async function JobPage({
 
   /**
    * Run a response action (sign out, deprovision, reset password, suspend, un-suspend)
-   * against the account this check was about. RESPONDER or ADMIN only. The typed mailbox is
-   * re-checked here, not only in the browser, so the confirmation is a real gate rather than
-   * a client-side nicety. A reset password is handed back through a one-time token, never in
-   * the URL or the database.
+   * against the account this check was about. A reset password is handed back through a
+   * one-time token, never in the URL or the database.
+   *
+   * Finding S1: this used to act on whatever mailbox the form posted — any account in the
+   * tenant, super admins included — and a RESPONDER was shown the new password. Now, in order:
+   * the role must allow THIS action (reset and un-suspend are ADMIN-only); the target is read
+   * from the job record by id, never from the form, and must be in a configured domain; the
+   * typed confirmation must equal that mailbox; and GAM must positively confirm the account is
+   * not a super admin, and that a delegated admin is only being contained by a Warden ADMIN
+   * (adminCheckRefusal). Settings are read inside the action, never closed over (finding S2).
    */
   async function runResponse(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    if (u.role === 'ANALYST') redirect(`/jobs/${id}?error=respforbidden`);
 
     const action = String(formData.get('action') ?? '');
-    const mailbox = String(formData.get('mailbox') ?? '').trim().toLowerCase();
-    const confirm = String(formData.get('confirm') ?? '').trim().toLowerCase();
     if (!isResponseAction(action)) redirect(`/jobs/${id}?error=badaction`);
-    if (!mailbox || confirm !== mailbox) redirect(`/jobs/${id}?error=respconfirm`);
+    if (!responseRoleAllowed(u.role, action)) {
+      redirect(`/jobs/${id}?error=${u.role === 'RESPONDER' ? 'respadminonly' : 'respforbidden'}`);
+    }
 
-    const def = RESPONSE_ACTIONS[action as ResponseAction];
-    const result = await runUserAction(s.gamPath, mailbox, action as ResponseAction);
+    const cur = await getSettings(prisma);
+    const bound = bindResponseTarget(
+      await prisma.wardenJob.findUnique({ where: { id } }),
+      formData.get('confirm'),
+      cur.domains
+    );
+    if (!bound.ok) redirect(`/jobs/${id}?error=${bound.error}`);
+    const mailbox = bound.mailbox;
+    const def = RESPONSE_ACTIONS[action];
 
-    await prisma.wardenAudit.create({
-      data: {
-        operator: u.email,
-        action: `user_${action}`,
-        target: mailbox,
-        detail: result.ok ? `${def.done}` : `FAILED: ${result.detail}`
-      }
-    }).catch(() => undefined);
+    const refused = await workspaceAdminRefusal(cur.gamPath, mailbox, action, u.role);
+    if (refused) {
+      // Best effort: the refusal is the safe outcome either way, but an attempt on an admin
+      // account is exactly what an audit reader wants to see.
+      await prisma.wardenAudit
+        .create({ data: { operator: u.email, action: `user_${action}`, target: mailbox, detail: refused.slice(0, 500) } })
+        .catch((e) => console.error(`[warden] audit of refused user_${action} on ${mailbox} failed: ${errText(e)}`));
+      redirect(`/jobs/${id}?${new URLSearchParams({ respmsg: refused, respok: '0' }).toString()}`);
+    }
+
+    // Finding S9: the audit row used to be written AFTER GAM ran, with errors swallowed — so a
+    // database hiccup meant an account was reset with no record anywhere. The attempt is
+    // recorded first, and no record means no action.
+    const attempt = await prisma.wardenAudit
+      .create({ data: { operator: u.email, action: `user_${action}`, target: mailbox, detail: `ATTEMPTED: ${def.done} — outcome not recorded` } })
+      .catch((e) => {
+        console.error(`[warden] audit write failed; refusing user_${action} on ${mailbox}: ${errText(e)}`);
+        return null;
+      });
+    if (!attempt) redirect(`/jobs/${id}?error=respaudit`);
+
+    const result = await runUserAction(cur.gamPath, mailbox, action);
+
+    // If this update fails the row still says ATTEMPTED / outcome not recorded, which is true.
+    await prisma.wardenAudit
+      .update({ where: { id: attempt.id }, data: { detail: result.ok ? def.done : `FAILED: ${result.detail}` } })
+      .catch((e) => console.error(`[warden] audit outcome for user_${action} on ${mailbox} (row ${attempt.id}) not recorded: ${errText(e)}`));
 
     const msg = result.ok ? `${mailbox} — ${def.done}.` : `Could not ${def.label.toLowerCase()}: ${result.detail}`;
     const params = new URLSearchParams({ respmsg: msg, respok: result.ok ? '1' : '0' });
@@ -343,41 +466,86 @@ export default async function JobPage({
 
   /**
    * Remove one piece of persistence the check found — a filter, forwarding address, delegate,
-   * or forwarding itself. Same gate as the other account actions (RESPONDER/ADMIN, typed-mailbox
-   * confirm) plus a required reason captured to the audit. The target (filter id / address) is
-   * passed from the rendered item, but the action is the narrowest possible GAM mutation and the
-   * mailbox is re-confirmed here, so a bad value just fails to build a command.
+   * or forwarding itself. RESPONDER/ADMIN, plus a required reason captured to the audit.
+   *
+   * Same binding as runResponse (finding S1): the mailbox comes from the job record and must be
+   * in a configured domain and confirmed by typing it, the account must not be a super admin
+   * (a delegated admin only by a Warden ADMIN), and the filter id / address must be one THIS
+   * check's own output lists — a posted
+   * target the check never found is refused rather than handed to GAM.
    */
   async function removePersistence(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    if (u.role === 'ANALYST') redirect(`/jobs/${id}?error=respforbidden`);
+    if (!responseRoleAllowed(u.role, 'remove')) redirect(`/jobs/${id}?error=respforbidden`);
 
-    const mailbox = String(formData.get('mailbox') ?? '').trim().toLowerCase();
-    const confirm = String(formData.get('confirm') ?? '').trim().toLowerCase();
     const kind = String(formData.get('kind') ?? '');
-    const target = String(formData.get('target') ?? '');
-    const reason = String(formData.get('reason') ?? '').trim();
     if (!isRemoveKind(kind)) redirect(`/jobs/${id}?error=badaction`);
-    if (!mailbox || confirm !== mailbox) redirect(`/jobs/${id}?error=respconfirm`);
+    // Turning forwarding off has no target, and removalTargetFound accepts any target for it —
+    // so a posted one is discarded here rather than carried into the audit rows and the redirect
+    // URL (review: forged audit detail, or ~1MB of padding that breaks the redirect header after
+    // GAM has already run). Every other target is a filter id or an address: capped the same way.
+    const rawTarget = String(formData.get('target') ?? '').trim();
+    if (kind !== 'forward_off' && rawTarget.length > MAX_MAILBOX_LENGTH) redirect(`/jobs/${id}?error=resptarget`);
+    const target = kind === 'forward_off' ? '' : rawTarget;
+    const reason = String(formData.get('reason') ?? '').trim().slice(0, 500);
     if (!reason) redirect(`/jobs/${id}?error=reason`);
 
-    const result = await runRemoveAction(s.gamPath, mailbox, kind as RemoveKind, target);
+    const cur = await getSettings(prisma);
+    const bound = bindResponseTarget(
+      await prisma.wardenJob.findUnique({ where: { id } }),
+      formData.get('confirm'),
+      cur.domains
+    );
+    if (!bound.ok) redirect(`/jobs/${id}?error=${bound.error}`);
+    const mailbox = bound.mailbox;
 
-    await prisma.wardenAudit.create({
-      data: {
-        operator: u.email,
-        action: `remove_${kind}`,
-        target: mailbox,
-        detail:
-          `${result.ok ? 'removed' : 'FAILED'}: ${kind}${target ? ` ${target}` : ''}` +
-          `${result.ok ? '' : ` — ${result.detail}`} — reason: ${reason}`
-      }
-    }).catch(() => undefined);
+    // The check's own output is the list of what may be removed. Unreadable output is a
+    // refusal, not an empty list to skip past — and it is reported as unreadable, not as
+    // "that item was not found", which would send the operator after the wrong cause.
+    const found = await readFile(path.join(LOG_DIR, `${id}.out`), 'utf8')
+      .then((blob) => parseRemovableItems(blob))
+      .catch((e) => {
+        console.error(`[warden] removePersistence: cannot read the output of check ${id}: ${errText(e)}`);
+        return null;
+      });
+    if (!found) redirect(`/jobs/${id}?error=resplog`);
+    if (!removalTargetFound(found, kind, target)) redirect(`/jobs/${id}?error=resptarget`);
+
+    const what = `${kind}${target ? ` ${target}` : ''}`;
+    const refused = await workspaceAdminRefusal(cur.gamPath, mailbox, 'remove', u.role);
+    if (refused) {
+      await prisma.wardenAudit
+        .create({ data: { operator: u.email, action: `remove_${kind}`, target: mailbox, detail: `${refused.slice(0, 400)} — ${what}` } })
+        .catch((e) => console.error(`[warden] audit of refused remove_${kind} on ${mailbox} failed: ${errText(e)}`));
+      redirect(`/jobs/${id}?${new URLSearchParams({ respmsg: refused, respok: '0' }).toString()}`);
+    }
+
+    // Finding S9: record the attempt before GAM runs; no record, no action.
+    const attempt = await prisma.wardenAudit
+      .create({ data: { operator: u.email, action: `remove_${kind}`, target: mailbox, detail: `ATTEMPTED: ${what} — outcome not recorded — reason: ${reason}` } })
+      .catch((e) => {
+        console.error(`[warden] audit write failed; refusing remove_${kind} on ${mailbox}: ${errText(e)}`);
+        return null;
+      });
+    if (!attempt) redirect(`/jobs/${id}?error=respaudit`);
+
+    const result = await runRemoveAction(cur.gamPath, mailbox, kind, target);
+
+    await prisma.wardenAudit
+      .update({
+        where: { id: attempt.id },
+        data: {
+          detail:
+            `${result.ok ? 'removed' : 'FAILED'}: ${what}` +
+            `${result.ok ? '' : ` — ${result.detail}`} — reason: ${reason}`
+        }
+      })
+      .catch((e) => console.error(`[warden] audit outcome for remove_${kind} on ${mailbox} (row ${attempt.id}) not recorded: ${errText(e)}`));
 
     const msg = result.ok
-      ? `${mailbox} — removed ${kind}${target ? ` ${target}` : ''}. Re-run the account check to confirm it is clean.`
+      ? `${mailbox} — removed ${what}. Re-run the account check to confirm it is clean.`
       : `Could not remove ${kind}: ${result.detail}`;
     const params = new URLSearchParams({ respmsg: msg, respok: result.ok ? '1' : '0' });
     revalidatePath(`/jobs/${id}`);
@@ -416,11 +584,14 @@ export default async function JobPage({
     redirect(`/jobs/${id}?${new URLSearchParams({ respmsg: msg, respok: '1' }).toString()}`);
   }
 
-  // Account-check response panel data: the mailbox, and whether it is currently suspended.
-  const acMailbox = job.kind === 'ACCOUNT_CHECK'
-    ? (job.query || (() => { try { return JSON.parse(job.argsJson ?? '{}').user as string; } catch { return ''; } })())
-    : '';
-  const acSuspended = acMailbox && user.role !== 'ANALYST' && (job.status === 'DONE' || job.status === 'INCOMPLETE')
+  // Account-check response panel data: the mailbox, and whether it is currently suspended. The
+  // mailbox is derived exactly as the server actions derive it (accountCheckMailbox), so the
+  // panel never offers an action the action itself would refuse.
+  const acMailbox = accountCheckMailbox(job);
+  // Only the district's own accounts are actionable (finding S1); an address outside the
+  // configured domains still gets its read-only check, but no buttons.
+  const acInDomain = !!acMailbox && !!mailboxDomainKey(acMailbox, s.domains);
+  const acSuspended = acMailbox && acInDomain && user.role !== 'ANALYST' && (job.status === 'DONE' || job.status === 'INCOMPLETE')
     ? await userSuspended(s.gamPath, acMailbox).catch(() => null)
     : null;
   const newPassword = takeOnce(resp);
@@ -450,7 +621,7 @@ export default async function JobPage({
     : null;
   // The filters/forwarding/delegates a check found, as removable items. Responder/admin only;
   // an analyst sees the findings but not the remove controls.
-  const removableItems = acBlob && acMailbox && user.role !== 'ANALYST' ? parseRemovableItems(acBlob) : [];
+  const removableItems = acBlob && acInDomain && user.role !== 'ANALYST' ? parseRemovableItems(acBlob) : [];
 
   return (
     <div className="max-w-5xl space-y-5">
@@ -598,6 +769,10 @@ export default async function JobPage({
               These act on <span className="mono">{acMailbox}</span> immediately. Each one asks you to type the
               mailbox to confirm, and is written to the audit log. For a confirmed takeover, Force sign-out +
               Revoke app passwords + Reset password evicts the attacker while keeping the account alive.
+              Reset password and Un-suspend are ADMIN-only. A Google Workspace super admin is always
+              refused; a delegated admin can be signed out, revoked, suspended or cleaned of persistence by
+              a Warden ADMIN only, and is never reset or un-suspended from here &mdash; handle those in the
+              Google Admin console.
             </p>
           </div>
 
@@ -616,8 +791,15 @@ export default async function JobPage({
             </div>
           )}
 
+          {!acInDomain ? (
+            <p className="text-sm text-text-muted">
+              <span className="mono">{acMailbox}</span> is not in a configured staff or student domain, so no
+              account action is offered. The check above is read-only and still stands.
+            </p>
+          ) : (
           <div className="grid gap-2 sm:grid-cols-2">
-            {(['signout', 'deprovision', 'reset'] as const).map((k) => {
+            {/* Only the actions this role may run — the server action enforces the same rule. */}
+            {(['signout', 'deprovision', 'reset'] as const).filter((k) => responseRoleAllowed(user.role, k)).map((k) => {
               const d = RESPONSE_ACTIONS[k];
               return (
                 <div key={k}>
@@ -636,21 +818,32 @@ export default async function JobPage({
               );
             })}
             <div>
-              {acSuspended === true ? (
-                <ConfirmAction action={runResponse} mailbox={acMailbox} actionKey="unsuspend"
-                  label={RESPONSE_ACTIONS.unsuspend.label} blurb={RESPONSE_ACTIONS.unsuspend.blurb}
-                  reversible={RESPONSE_ACTIONS.unsuspend.reversible} danger={false} confirmText={acMailbox} />
+              {/* Un-suspend is ADMIN-only (it can undo a containment while the attacker still
+                  holds the password); a RESPONDER sees why instead of a button the server refuses. */}
+              {acSuspended === true && !responseRoleAllowed(user.role, 'unsuspend') ? (
+                <p className="text-xs text-text-muted">
+                  Un-suspending restores access and can undo a containment, so it is ADMIN-only.
+                </p>
               ) : (
-                <ConfirmAction action={runResponse} mailbox={acMailbox} actionKey="suspend"
-                  label={RESPONSE_ACTIONS.suspend.label} blurb={RESPONSE_ACTIONS.suspend.blurb}
-                  reversible={RESPONSE_ACTIONS.suspend.reversible} danger confirmText={acMailbox} />
+                <>
+                  {acSuspended === true ? (
+                    <ConfirmAction action={runResponse} mailbox={acMailbox} actionKey="unsuspend"
+                      label={RESPONSE_ACTIONS.unsuspend.label} blurb={RESPONSE_ACTIONS.unsuspend.blurb}
+                      reversible={RESPONSE_ACTIONS.unsuspend.reversible} danger={false} confirmText={acMailbox} />
+                  ) : (
+                    <ConfirmAction action={runResponse} mailbox={acMailbox} actionKey="suspend"
+                      label={RESPONSE_ACTIONS.suspend.label} blurb={RESPONSE_ACTIONS.suspend.blurb}
+                      reversible={RESPONSE_ACTIONS.suspend.reversible} danger confirmText={acMailbox} />
+                  )}
+                  <p className="mt-0.5 text-xs text-text-muted">
+                    {acSuspended === true ? RESPONSE_ACTIONS.unsuspend.blurb : RESPONSE_ACTIONS.suspend.blurb}
+                    {acSuspended === null && ' (current suspend state unknown)'}
+                  </p>
+                </>
               )}
-              <p className="mt-0.5 text-xs text-text-muted">
-                {acSuspended === true ? RESPONSE_ACTIONS.unsuspend.blurb : RESPONSE_ACTIONS.suspend.blurb}
-                {acSuspended === null && ' (current suspend state unknown)'}
-              </p>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -859,6 +1052,13 @@ export default async function JobPage({
             <h2 className="mb-2 text-sm font-medium">
               {stats._count} messages · {mailboxes} mailboxes
             </h2>
+            {ownCount > 0 && (
+              <p className="mb-2 text-xs text-text-muted">
+                Not counted: {ownCount} message{ownCount === 1 ? '' : 's'} that look like Warden&rsquo;s own
+                notifications. They are still listed in the pick list, and the sweep still covers their
+                mailboxes &mdash; a lure can dress itself up as one.
+              </p>
+            )}
             <table className="w-full border-collapse text-sm">
               <thead>
                 <tr><th className="th">Sender</th><th className="th w-16">Msgs</th></tr>
@@ -896,7 +1096,7 @@ export default async function JobPage({
         this codebase: a scan for a domain provably present in message bodies returned
         zero. Zero is a reason to re-read the query, never a reason to delete.
       */}
-      {job.kind === 'SCOPE' && job.status === 'DONE' && stats._count === 0 && (
+      {job.kind === 'SCOPE' && job.status === 'DONE' && allFindings === 0 && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--warning) / 0.5)' }}>
           <strong className="text-warning">This scope matched nothing, so there is nothing to sweep.</strong>
           <p className="mt-1 text-text-muted">
@@ -908,7 +1108,7 @@ export default async function JobPage({
         </div>
       )}
 
-      {job.kind === 'SCOPE' && job.status === 'DONE' && stats._count > 0 && (
+      {job.kind === 'SCOPE' && job.status === 'DONE' && allFindings > 0 && (
         <div className="card space-y-3" style={{ borderColor: 'rgb(var(--danger) / 0.35)' }}>
           <h2 className="flex items-center gap-2 text-sm font-semibold">
             <ShieldAlert size={16} style={{ color: 'rgb(var(--danger))' }} />
@@ -928,17 +1128,45 @@ export default async function JobPage({
             </div>
             <ul className="mt-2 space-y-1 text-xs text-text-muted">
               <li>
-                The sweep re-runs the query live, so anything that has arrived since the scope
-                is also trashed. That count is a snapshot, not a contract.
+                This sweep acts only in the <strong>{scopeGate?.reach ?? 0}</strong> mailboxes this
+                scope found (all but those holding only internal mail), never the whole domain; the
+                exclusions below decide what is trashed inside each. A copy that arrives in another
+                mailbox after the scope is not swept; the verify reports it, and a fresh scope picks it up.
               </li>
               <li>
-                At most <strong>{s.maxToTrashPerMailbox}</strong> messages are removed per
-                mailbox. A mailbox holding more than that keeps the remainder &mdash; the verify
-                will report them as survivors.
+                It must be confirmed within <strong>{limits.maxScopeAgeMinutes}</strong> minutes of the
+                scope finishing
+                {sweepWindowCloses ? <> &mdash; the window closes at {fmtClock(sweepWindowCloses)}</> : null}
+                . After that, run the scope again and sweep from the new one. A sweep confirmed in time
+                may wait in the queue up to {SWEEP_QUEUE_GRACE_MIN} minutes past the window.
+              </li>
+              <li>
+                At most <strong>{limits.maxMailboxes}</strong> mailboxes per sweep and{' '}
+                <strong>{limits.maxPerMailbox}</strong> messages per mailbox. A scope over either
+                is refused rather than swept part-way.
               </li>
               <li>Messages go to Trash, not permanent delete, and Gmail purges Trash after 30 days.</li>
             </ul>
           </div>
+
+          {!s.protectInternalSenders && (
+            <div className="rounded border p-3 text-sm"
+                 style={{ background: 'rgb(var(--danger) / 0.1)', borderColor: 'rgb(var(--danger) / 0.4)' }}>
+              <strong className="text-danger">Internal senders are NOT protected.</strong> This host
+              allows it and an ADMIN has turned the protection off, so this sweep can trash mail sent
+              from your own domain. Turn &ldquo;Never sweep internal senders&rdquo; back on in
+              Settings after the incident.
+            </div>
+          )}
+          {liftedSubjects.length > 0 && (
+            <div className="rounded border p-3 text-sm"
+                 style={{ background: 'rgb(var(--danger) / 0.1)', borderColor: 'rgb(var(--danger) / 0.4)' }}>
+              <strong className="text-danger">Built-in responder subjects are NOT protected:</strong>{' '}
+              <span className="mono">{liftedSubjects.join(', ')}</span>. This host allows it and an ADMIN
+              removed them from Settings, so this sweep can trash warnings with those subjects. Put them
+              back in &ldquo;Never sweep messages with these subjects&rdquo; after the incident.
+            </div>
+          )}
 
           <div className="text-xs text-text-muted">
             <div>Effective query, with responder protections appended:</div>
@@ -951,10 +1179,15 @@ export default async function JobPage({
             </div>
           </div>
 
-          {sweepBlocked ? (
+          {querySweepBlocked ? (
             <div className="rounded border p-3 text-sm"
                  style={{ background: 'rgb(var(--danger) / 0.1)', borderColor: 'rgb(var(--danger) / 0.4)' }}>
-              {sweepBlocked}
+              {querySweepBlocked}
+              {!destructiveBlocked && pickOpen && user.role !== 'ANALYST' && (
+                <div className="mt-1 text-xs text-text-muted">
+                  The hand-picked list below still works: it acts only on the exact messages you tick.
+                </div>
+              )}
             </div>
           ) : user.role === 'ANALYST' ? (
             <div className="text-sm text-text-muted">
@@ -1001,7 +1234,7 @@ export default async function JobPage({
         refuse — a sender-only query getting bounced is the friction this removes. Same
         DONE+findings gate and role/destructive gates as the sweep above.
       */}
-      {job.kind === 'SCOPE' && job.status === 'DONE' && pickRows.length > 0 && !sweepBlocked && user.role !== 'ANALYST' && (
+      {job.kind === 'SCOPE' && job.status === 'DONE' && pickRows.length > 0 && !destructiveBlocked && user.role !== 'ANALYST' && (
         <form action={createTrashSelected} className="card space-y-3">
           <h2 className="text-sm font-semibold">Pick exact messages to label &amp; Trash</h2>
           <p className="text-xs text-text-muted">
@@ -1009,6 +1242,22 @@ export default async function JobPage({
             moved to Trash by their exact Gmail id &mdash; recoverable, kept as evidence. This touches
             only what you tick: no query, nothing to refuse, no other mailbox reached.
           </p>
+          {!s.protectInternalSenders && (
+            <p className="rounded border p-2 text-xs"
+               style={{ background: 'rgb(var(--danger) / 0.1)', borderColor: 'rgb(var(--danger) / 0.4)' }}>
+              <strong className="text-danger">Internal senders are NOT protected</strong> &mdash; mail
+              from your own domain can be ticked. Turn &ldquo;Never sweep internal senders&rdquo; back on
+              in Settings after the incident.
+            </p>
+          )}
+          {liftedSubjects.length > 0 && (
+            <p className="rounded border p-2 text-xs"
+               style={{ background: 'rgb(var(--danger) / 0.1)', borderColor: 'rgb(var(--danger) / 0.4)' }}>
+              <strong className="text-danger">Built-in responder subjects are NOT protected</strong>{' '}
+              (<span className="mono">{liftedSubjects.join(', ')}</span>) &mdash; put them back in Settings
+              after the incident.
+            </p>
+          )}
           <div className="max-h-96 divide-y overflow-y-auto rounded border">
             {pickRows.map((m) => {
               // Responder reports and internal senders are listed (they are the record of who
@@ -1026,6 +1275,11 @@ export default async function JobPage({
                     <span className="mono text-text-muted">{m.mailbox}</span>
                     {m.dateHdr ? <span className="text-text-muted"> &middot; {m.dateHdr}</span> : null}
                     {guarded ? <span className="pill pill-ok ml-2">protected &middot; {guarded}</span> : null}
+                    {m.ownTraffic && !guarded ? (
+                      <span className="pill ml-2" title="Its subject or From looks like Warden's own notification, but it is not from an internal sender. Check it before ticking.">
+                        looks like a Warden notice
+                      </span>
+                    ) : null}
                     <span className="block break-words">{m.subject ?? '(no subject)'}</span>
                     {m.sender ? <span className="mono block text-text-muted">{m.sender}</span> : null}
                   </span>

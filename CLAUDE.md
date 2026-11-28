@@ -27,8 +27,8 @@ the theme is a setting — neither belongs here.)
 
 **Docker is the same rule in a different place.** The compose `.env` beside
 `docker-compose.yml` lives on the Docker host and carries the bootstraps, the host answers
-(port, sites, allow list) and `WARDEN_ALLOW_DESTRUCTIVE` — the container cannot write it,
-which is what makes it an acceptable home for the gate. Host-side commands shown in the
+(port, sites, allow list), `WARDEN_ALLOW_DESTRUCTIVE` and the sweep limits below — the container
+cannot write it, which is what makes it an acceptable home for the gates. Host-side commands shown in the
 console come from `src/lib/runtime.ts`, never hard-coded.
 
 ### The one deliberate exception
@@ -45,6 +45,13 @@ the `warden` user. That made the gate decorative. If you find yourself moving it
 convenience, you are removing the only thing standing between a stolen session and 7,697
 mailboxes.
 
+The per-sweep limits are the same class of host gate, in the same drop-in (or compose `.env`),
+and never a UI setting — a ceiling a stolen ADMIN session can raise is not a ceiling:
+`WARDEN_SWEEP_MAX_MAILBOXES` (default 500), `WARDEN_SWEEP_MAX_PER_MAILBOX` (default 50),
+`WARDEN_SWEEP_MAX_SCOPE_AGE_MIN` (default 60), `WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS` (unset =
+internal senders locked protected, and the staff domain they key on locked once set) and
+`WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS` (unset = the four built-in subjects cannot be removed).
+
 ## Operational rules, each paid for in September 2026
 
 **Gmail search cannot reliably match a bare domain inside a URL.** A scan for
@@ -54,6 +61,18 @@ different — they substring-match the body and *will* match the URL.
 
 **Never sweep on `from:` alone.** A sender-scoped sweep of a compromised partner-district account would
 have destroyed 51 live IEP and case-conference messages. `assertSweepSafe()` refuses it.
+
+**A negated term excludes; it never narrows.** `-"zzqx"`, `""`, a bare `subject:` and
+`subject:x OR newer_than:7d` all passed the old substring check as "narrowed" (S3) — each matches
+nearly everything. `sweepQueryReason()` reads the query as Gmail does, and refuses anything it
+would have to guess about: any OR, AROUND, a `-` that might bind to the wrong term, a trailing
+`-`/`NOT` (which would bind to the appended exclusions), look-alike or invisible characters. A
+guard that has to guess what Gmail will match must not guess in favour of deleting.
+
+**A sweep reaches only the mailboxes its scope measured** (`users a@x,…`, never `domains_ns`), and
+only within the scope-age window. A ceiling measured on one set and enforced on another is not a
+ceiling: scope `subject:the after:<today>` at 00:05 found 3 mailboxes, and the same query swept
+domain-wide at 17:00.
 
 **Never HUNT on `from:` alone either.** The same fact bites without deleting anything. An
 unscoped sender indicator returned 1,981 findings in one 45-day dry run — mostly a partner
@@ -119,7 +138,19 @@ truncated another. Both let real phish through a verification that reported clea
 
 **Never sweep responders.** `[Phish Alert]`, `DO NOT OPEN`, `Phishing Alert`, `Heads Up`
 and internal senders are excluded from every sweep. Those messages are the record of who
-caught the attack.
+caught the attack. Enforced in code (`enforceSweepProtections`, in getSettings and again in the
+worker), not by a setting: Settings can only add subjects. Internal senders become sweepable only
+when the host sets `WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1` AND an ADMIN turns the toggle off — for a
+lure sent FROM a compromised internal account. Turn it back on afterwards. A built-in subject is
+removable only when the host sets `WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1` — for a lure whose own
+subject contains one. **Protection read from sender-written fields must not shrink what a sweep
+can reach:** a finding counts as an internal sender only when its From names exactly one bare
+address in the staff domain (`findingSender()`); any From with a display-name address, a comment,
+a stray quote or a second mailbox is stored whole as `From: <raw>` and is never internal, because a
+sender who writes the header can make a single "parsed" address say anything; rows that look like
+Warden's own mail are stored (flagged `ownTraffic`), not dropped; and a query sweep's mailbox list
+leaves out only mailboxes whose every match is an internal sender, which `-from:<staff>` excludes
+anyway. A lock on a protection covers the setting it keys on: the staff domain is locked once set.
 
 **Trash, never delete.** Recoverable, and it stays available as evidence.
 
@@ -207,4 +238,40 @@ token takeover: the persistence is the OAuth grant, not anything in the mailbox.
 - **No district data or credentials in tracked files.** This repository is public. Domains,
 addresses, IP ranges, hostnames and people's names belong in the database (entered through
 the setup wizard) or in the gitignored `private/` directory — never in code, comments,
-tests or docs. Tests use `example.org` / `example.edu` and invented names.
+tests or docs. Tests use `example.org` / `example.edu` and invented names. **Encoded values
+count:** check base64, URL-encoded and tracking parameters in captured lure fixtures (`me56=`,
+`?e=`, `?u=`) — a 2026-09-30 eSign fixture carried a real staff address as base64 in a
+click-tracking fragment while every visible name in it was invented.
+- **An inline `'use server'` action never references settings from the component's scope.** Next
+  serialises every captured value into the rendered form as an encrypted bound argument, so
+  `s.domains[x]` inside an action shipped the whole decrypted settings object, secrets included,
+  to every viewer (S2). Call `getSettings(prisma)` inside the action and capture only non-secret
+  ids. After `next build`, `encryptActionBoundArgs(` in `.next/server/app/**/page.js` shows what
+  each page binds.
+- **A state change is a conditional write on the state the operator saw**
+  (`updateMany where {id, state: from}`); count 0 means someone else got there first, so say so
+  instead of overwriting. Validate a posted state with `parseState(v, Object.values(<Prisma
+  enum>))`, never `as never`. A write that copies a verdict onto another row — a twin mirror, a
+  job, a bulk id list — adds `...spareConfirmed(Object.values(<that table's enum>), role, note)`
+  (role `null` in a script). Never hand-write a `notIn` list of confirmed states:
+  WardenReportState has no CONFIRMED_COMPROMISE, Prisma rejects it at runtime, and a swallowed
+  rejection stops the mirror without anyone being told.
+- **An account action takes its target from the job, never the form.** `bindResponseTarget`
+  reads the mailbox from the ACCOUNT_CHECK row, and `workspaceAdminRefusal(gamPath, mailbox,
+  action, role)` runs before GAM — pass the real action and role. Anything that creates an
+  ACCOUNT_CHECK runs `checkTarget(mailbox, settings.domains)` first.
+- **A setting that names a program is allow-listed, never deny-listed.** gamPath's old prefix
+  denylist passed `/bin/bash`, `/opt/../tmp/x` and `//tmp/x`; the AI CLI's basename check passed
+  `/tmp/claude`. `exec-path.ts` decides: absolute, canonical (normalising must not change it),
+  the right file name, inside an install directory. Every spawn of gamPath calls
+  `assertGamPath()` first, and Settings refuses to save a path it would refuse to run. The AI
+  prompt goes on the CLI's stdin, never in argv, because argv is world-readable.
+- **`currentUser()` can throw Next's redirect** (an account that must change its password).
+  Never call it, `requireUser` or `requireRole` inside a try/catch that swallows errors. A new
+  non-`/api` route handler that such an account must reach goes in `mustChangeGate`. The
+  middleware stamps `x-warden-path` on every request and overwrites a client-sent one; do not add
+  matcher exclusions for page paths, or that page accepts a forged header.
+- **Any new code path that checks a password uses `beginLoginAttempt()`** before its first
+  await, and settles it with `loginAttemptFailed()` / `loginAttemptSucceeded()`. Never
+  `loginLockRemainingMs()`, then an await, then `recordLoginFailure()`: 40 parallel POSTs got 40
+  guesses that way.

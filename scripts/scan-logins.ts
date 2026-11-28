@@ -10,7 +10,7 @@ import { runLoginScan, nearestGrant } from '../src/lib/loginscan';
 import type { RawLoginEvent, Baseline, AppGrant } from '../src/lib/baseline';
 import { ipPrefix } from '../src/lib/baseline';
 import type { NetVerdict } from '../src/lib/baseline';
-import { MAIL_SCOPE } from '../src/lib/gam';
+import { MAIL_SCOPE, assertGamPath } from '../src/lib/gam';
 import { lookupIp, classifyOrg, netKey } from '../src/lib/rdap';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { sendMail, riskDigest, scanFailure } from '../src/lib/mailer';
@@ -93,6 +93,8 @@ export async function run(opts: { days?: number } = {}) {
     const start = new Date(around.getTime() - 10 * 60_000).toISOString();
     const end = new Date(around.getTime() + 10 * 60_000).toISOString();
     const csv = await new Promise<string>((resolve) => {
+      // gamPath is an ADMIN-editable setting: never spawn it unless it is the installed GAM.
+      assertGamPath(settings.gamPath);
       let out = '';
       // stderr is explicitly ignored, never left as an unread pipe that GAM could block on.
       const child = spawn(

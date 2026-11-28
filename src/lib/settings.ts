@@ -13,6 +13,7 @@
  */
 import type { PrismaClient } from '@prisma/client';
 import { DEFAULT_PROTECTED_SUBJECTS, type GamSettings } from './gam';
+import { enforceSweepProtections, withoutLockedSweepSettings, staffDomainChangeReason } from './sweep-gate';
 import { encryptFields, decryptFields, maskFields } from './crypto';
 import { KB4_DEFAULTS, type Kb4Settings } from './knowbe4';
 import { MAIL_DEFAULTS, type MailSettings, setBrand } from './mailer';
@@ -591,9 +592,11 @@ export const DEFAULTS: WardenSettings = {
   ai: {
     enabled: false,
     // Which agent CLI to run: 'claude' (Anthropic Claude Code) or 'codex' (OpenAI Codex). The
-    // command below is derived from this unless you set a custom one whose program matches.
+    // command is derived from this. A custom `command` contributes ONLY its program (argv[0]) and
+    // only when it matches the engine; the flags are fixed in ai.ts and the prompt goes on stdin.
+    // Just the program here, so nobody reads a `{prompt}` placeholder as something that is used.
     engine: 'claude',
-    command: ['claude', '-p', '{prompt}', '--output-format', 'json'],
+    command: ['claude'],
     timeoutSeconds: 120,
     // How much the interactive Assistant page may do. off = page hidden; advisory = suggestions
     // only, no data; read = may read Warden's own data (reports, flags, job results) to answer
@@ -628,9 +631,9 @@ export const FIELDS = [
   { section: 'Branding', key: 'branding.logo', label: 'Logo', type: 'image',
     help: 'Optional. Shown in the header of the HTML notifications emailed to your team (risk digests, takeover alarms, sweep notices). Embedded inline so it renders without an external fetch — PNG works best; keep it small (max 256 KB). The staff sign-in verification email stays plain text by design and never carries the logo. Leave blank to show the product name as text instead.' },
   { section: 'Google Workspace', key: 'gamPath', label: 'GAM binary path', type: 'text', sensitive: true,
-    help: 'Executed for every scope, sweep and scan. Encrypted at rest. Must be an absolute path (e.g. /opt/gam7/gam) and is rejected if it points under a temporary or user-writable location, so a changed setting cannot repoint it at an arbitrary program.' },
+    help: 'Executed for every scope, sweep and scan. Encrypted at rest. Must be an absolute, canonical path (no "..", "." or repeated slashes) to a program named gam inside /opt, /usr/bin, /usr/local/bin or /usr/local/lib, e.g. /opt/gam7/gam. Anything else is refused before it runs, so a changed setting cannot repoint it at an arbitrary program.' },
   { section: 'Google Workspace', key: 'domains.staff', label: 'Staff domain', type: 'text', required: true,
-    help: 'The primary Google Workspace domain staff mailboxes live in, e.g. example.org. Scopes, sweeps and sign-in scans act on this domain.' },
+    help: 'The primary Google Workspace domain staff mailboxes live in, e.g. example.org. Scopes, sweeps and sign-in scans act on this domain, and "Never sweep internal senders" means senders at it. Once set it is locked unless the host sets WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1: changing it would otherwise unprotect internal mail without the host lock.' },
   { section: 'Google Workspace', key: 'domains.students', label: 'Student domain', type: 'text',
     help: 'If students are on a separate domain or subdomain (e.g. students.example.org). Leave blank if staff and students share one domain.' },
   { section: 'Sign-in risk', key: 'districtIpPrefix', label: 'District egress IP prefix', type: 'text',
@@ -638,7 +641,7 @@ export const FIELDS = [
   { section: 'Google Workspace', key: 'sweepWarningLabel', label: 'Warning label on swept mail', type: 'text',
     help: "After a sweep, everything it trashed gets this label as a red chip beside the subject, visible in Trash and in search for anyone who goes looking. Gmail does not allow a delivered message to have its subject or body changed, so a label is the strongest marker possible without destroying the evidence. Only mailboxes the sweep actually hit receive the label. Leave blank to disable." },
   { section: 'Google Workspace', key: 'maxToTrashPerMailbox', label: 'Max messages to trash per mailbox', type: 'number',
-    help: 'GAM silently under-deletes without this.' },
+    help: 'GAM silently under-deletes without this. Capped at 50 in code: a larger value, or 0 (which GAM reads as no limit), is treated as 50. The ceiling is a host setting (WARDEN_SWEEP_MAX_PER_MAILBOX), not a UI one. A sweep whose scope has more than this many matching messages in one mailbox is refused rather than run partially — use the hand-picked path for that mailbox.' },
   { section: 'Google Workspace', key: 'scanTimeoutSeconds', label: 'Job timeout (seconds)', type: 'number',
     help: 'A full-domain scan across 1,360 mailboxes takes 8-15 minutes.' },
   { section: 'Sign-in risk', key: 'baselineWindowDays', label: 'Baseline learning window (days)', type: 'number',
@@ -651,10 +654,15 @@ export const FIELDS = [
     help: 'Overlaps the 6-hourly cadence on purpose.' },
   { section: 'Sign-in risk', key: 'riskFlagThreshold', label: 'Risk flag threshold', type: 'number',
     help: 'A sign-in is flagged at or above this score. 50 is the default and what the scoring was tuned against: Google calling a sign-in suspicious is 40 on its own, a network this person has never used is 20, and a relayable MFA challenge passed from an unfamiliar network — what both confirmed takeovers looked like — is 35. Lower it and ordinary travel starts flagging; raise it above 75 and a single strong signal can no longer raise a flag by itself.' },
+  // S3: this toggle is honoured only when the host sets WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1
+  // (enforceSweepProtections, sweep-gate.ts); otherwise it is locked on and saveSettings drops a
+  // change to it. It stays as a toggle because a lure sent FROM a hijacked staff or student
+  // account has no other containment path, and a host gate keeps a stolen ADMIN session from
+  // flipping it on its own.
   { section: 'Google Workspace', key: 'protectInternalSenders', label: 'Never sweep internal senders', type: 'boolean',
-    help: 'Protects responders. Turning this off risks deleting your own warnings.' },
+    help: 'Leave this on. Turning it off risks deleting your own warnings: staff forwarding the phish to IT are the record of who caught it. It is locked on unless the host sets WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1 (in the same root-owned drop-in or compose .env as WARDEN_ALLOW_DESTRUCTIVE), so a stolen session cannot turn it off. When the host allows it, turn it off only to remove a lure sent FROM a compromised staff or student account, sweep, then turn it back on. The protected subjects below stay protected either way, and a sweep run with this off says so in its audit row.' },
   { section: 'Google Workspace', key: 'protectedSubjects', label: 'Never sweep messages with these subjects', type: 'list',
-    help: 'One per line. Excluded from every sweep — these are the warnings your staff and IT send about an attack, and they are the record of who caught it. Add the subject prefix your own phish-report button uses.' },
+    help: 'One per line. Excluded from every sweep — these are the warnings your staff and IT send about an attack, and they are the record of who caught it. Add the subject prefix your own phish-report button uses. The built-in four ([Phish Alert], DO NOT OPEN, Phishing Alert, Heads Up) are always protected and cannot be removed here — this list only adds to them — unless the host sets WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1 (same place as WARDEN_ALLOW_DESTRUCTIVE). Then this list is used as written: remove a built-in only to sweep a lure whose subject contains it, then put it back. A subject matches as a phrase ("Heads Up" matches "Fwd: heads-up", not "Heads Upgrade"). Double quotes and invisible characters are dropped from each line.' },
   { section: 'Claude', key: 'ai.enabled', label: 'AI triage & assistant enabled', type: 'boolean',
     help: 'Optional. Runs the agent CLI chosen below. Degrades to manual when the CLI session expires.' },
   { section: 'Claude', key: 'ai.engine', label: 'AI engine', type: 'select',
@@ -665,7 +673,7 @@ export const FIELDS = [
     help: 'Controls the interactive Assistant page only (not report triage). off: the page is hidden. advisory: suggestions only — it has no access to data or mailboxes, so it can describe how to check something but cannot answer whether it happened. read: it may read Warden’s own data (reports, risk/forwarding/grant flags, job and sweep/verify results) to answer grounded questions. investigate: read, plus it may launch a read-only mailbox scan to check for new arrivals and report the count. No level can delete or alter mail — a sweep always requires the dry-run and your typed confirmation.' },
   { section: 'Claude', key: 'ai.timeoutSeconds', label: 'Claude timeout (seconds)', type: 'number' },
   { section: 'Claude', key: 'ai.command', label: 'CLI program (advanced override)', type: 'list',
-    help: 'Leave this alone. Only the FIRST line is used, and only to point at a claude or codex binary outside PATH (for example /usr/local/bin/claude); any further lines are ignored. The flags are fixed by the engine and are part of the security boundary — the CLI runs with no tools, no project settings, a read-only sandbox for codex, an empty working directory and a minimal environment — so they cannot be changed from here. A program whose name is not claude or codex is refused; one that does not match the selected engine is ignored and the engine default runs.' },
+    help: 'Leave this alone. Only the FIRST line is used, and only to point at a claude or codex binary outside PATH (for example /usr/local/bin/claude); any further lines are ignored. The flags are fixed by the engine and are part of the security boundary — the CLI runs with no tools, no project settings, a read-only sandbox for codex, an empty working directory and a minimal environment — so they cannot be changed from here. A program whose name is not claude or codex is refused; one that does not match the selected engine is ignored and the engine default runs. The program must be a bare claude / codex (found on the service PATH) or an absolute, canonical path inside /usr/bin, /usr/local/bin, /usr/local/lib, /opt, /app/node_modules/.bin or /var/lib/warden/.local/bin.' },
 
   { section: 'KnowBe4', key: 'knowbe4.enabled', label: 'KnowBe4 integration', type: 'boolean',
     help: 'Master switch. Off means neither direction runs.' },
@@ -928,7 +936,14 @@ export const FIELDS = [
  * Any key added to DEFAULTS after a settings row exists depends on this merge.
  */
 export async function getSettings(prisma: PrismaClient): Promise<WardenSettings> {
-  const s = await loadSettings(prisma);
+  /**
+   * S3: the responder protections and the per-mailbox ceiling are applied on EVERY read, so no
+   * caller — sweep, verify, label, hand-pick, the job page — can see them disabled. Emptying
+   * "Never sweep these subjects" once removed `[Phish Alert]` from every sweep's exclusions, and
+   * `maxToTrashPerMailbox` had no upper bound (0 is "no limit" to GAM). Settings can now only
+   * add subjects; the ceiling is a host env var, never a UI value.
+   */
+  const s = enforceSweepProtections(await loadSettings(prisma));
   // Apply branding as a module default, the same once-and-forget pattern as setDefaultTz. Every
   // path that sends mail reads settings first, so the mailer's product/org name is always current
   // without threading branding through render() and every digest call site.
@@ -986,10 +1001,20 @@ function deepMerge<T extends Record<string, unknown>>(base: T, patch: Record<str
 
 export async function saveSettings(
   prisma: PrismaClient,
-  next: Partial<WardenSettings>,
+  patch: Partial<WardenSettings>,
   updatedBy: string
 ): Promise<WardenSettings> {
+  // S3: internal-sender protection is locked on unless the host allows the toggle. A change to it
+  // is dropped here, so neither the stored value nor the audit row records a switch that has no
+  // effect. `current` below is the enforced read, so any save also rewrites a stale stored `false`
+  // as `true` — it cannot sit in the row waiting for the host gate to be opened.
+  const next = withoutLockedSweepSettings(patch);
   const current = (await getSettings(prisma)) as unknown as Record<string, unknown>;
+  // The staff domain is what internal-sender protection keys on, so while the host keeps that
+  // protection locked, a set staff domain cannot move (staffDomainChangeReason). The Settings and
+  // setup actions check this first and say why; this is the backstop for any other caller.
+  const locked = staffDomainChangeReason(next, (current.domains as Record<string, string> | undefined)?.staff);
+  if (locked) throw new Error(`Settings not saved: ${locked}`);
   const merged = deepMerge(current, next as Record<string, unknown>) as unknown as WardenSettings;
   const stored = encryptFields(merged as unknown as Record<string, unknown>);
   await prisma.wardenSetting.upsert({

@@ -127,17 +127,44 @@ export type VerifyVerdict = 'ALARM' | 'REVIEW' | 'CLEAR';
  *
  * A YES reply is a strong clean signal in its own right, so it clears even when the scan
  * could not run — the scan is corroboration, not a precondition for a person's own answer.
+ *
+ * `unchecked` names the checks the closing run could NOT complete — the reply mailbox, the sent
+ * email in the person's inbox, their filters. Without a YES, any of them makes it REVIEW. When
+ * messageLabels began throwing on a GAM failure (it used to return null, read as "deleted" and
+ * raised a false ALARM), the failure was recorded as a check but never reached this verdict, so a
+ * GAM error on the last read, with a clean scan, closed as CLEAR, emailed an all-clear saying the
+ * email was "left in the inbox", and auto-closed the risk flag BENIGN (review finding). A check
+ * that could not run is not a check that came back clean.
  */
 export function verifyVerdict(i: {
   decided: 'CONFIRMED_YES' | 'DENIED' | 'HIDDEN' | null;
   hideFilter: boolean;
   scanFindings: number;
   scanOk: boolean;
+  unchecked?: readonly string[];
 }): VerifyVerdict {
   if (i.decided === 'DENIED' || i.decided === 'HIDDEN' || i.hideFilter || i.scanFindings > 0) return 'ALARM';
   if (i.decided === 'CONFIRMED_YES') return 'CLEAR';
-  if (!i.scanOk) return 'REVIEW';
+  if (!i.scanOk || (i.unchecked?.length ?? 0) > 0) return 'REVIEW';
   return 'CLEAR';
+}
+
+/** Why a REVIEW could not be cleared: every check that did not complete, by name. */
+export function verifyReviewReason(i: { scanOk: boolean; unchecked?: readonly string[] }): string {
+  const parts = [...(i.unchecked ?? [])];
+  if (!i.scanOk) parts.push('the account scan');
+  const what = parts.length <= 1
+    ? parts[0] ?? 'a check'
+    : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+  return `Nobody confirmed this sign-in and ${what} could not be checked, so it could not be cleared automatically.`;
+}
+
+/**
+ * What the all-clear email says about the sent email. Only a state actually read from the mailbox
+ * — never a default that reads like one ("left in the inbox" was printed for a read that failed).
+ */
+export function clearEmailState(mailboxState: string | null, decided: 'CONFIRMED_YES' | 'DENIED' | 'HIDDEN' | null): string {
+  return mailboxState ?? (decided === 'CONFIRMED_YES' ? 'confirmed by the reply' : 'could not be read');
 }
 
 /** When to re-check the mailbox after sending, in minutes. "2,10,30" → [2,10,30]. */

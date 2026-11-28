@@ -13,6 +13,17 @@
 	tls {$WARDEN_TLS}
 
 	# Only your networks. This console can trash mail in every mailbox in the district.
+	#
+	# This allow list and the login throttle both trust the address Caddy sees. Under Docker's
+	# default userland proxy, a connection Docker relays instead of routing — IPv6 to the published
+	# port when the compose network has no IPv6, or a hairpin connection from the Docker host —
+	# reaches Caddy from the bridge gateway (e.g. 172.18.0.1), whoever sent it. Every such client
+	# then shares ONE throttle bucket (a few bad guesses lock them all out), and the gateway is
+	# inside 172.16.0.0/12, so a default allow list admits all of them. After first start, sign in
+	# and read the "login ... from <ip>" rows on the Audit page: if they show a 172.x gateway rather
+	# than your own address, enable IPv6 on the compose network (or set "userland-proxy": false
+	# with ip6tables in daemon.json, or run Caddy with network_mode: host), and take 172.16.0.0/12
+	# out of WARDEN_ALLOW_CIDRS unless your LAN really uses it.
 	@outside not remote_ip {$WARDEN_ALLOW_CIDRS} 127.0.0.1/8
 	respond @outside "Forbidden" 403
 
@@ -27,6 +38,11 @@
 	# X-Forwarded-Proto, which is what the console's same-origin check and Secure session
 	# cookie rely on.
 	reverse_proxy warden:3006 {
+		# The login throttle keys on the client's address (src/lib/throttle.ts clientIp). It reads
+		# the last X-Forwarded-For entry, which Caddy replaces with the peer address; X-Real-IP is
+		# overwritten here too, because Caddy otherwise passes a client-sent one straight through.
+		# Do not set trusted_proxies without changing clientIp to match.
+		header_up X-Real-IP {remote_host}
 		transport http {
 			# A scope across a large domain legitimately runs 8-15 minutes.
 			read_timeout 30m

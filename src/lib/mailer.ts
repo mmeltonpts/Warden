@@ -803,7 +803,11 @@ export function welcomeNotice(
         lines: [
           `Your password is not in this email. ${o.invitedBy} will pass it to you another way — ` +
             'this console can delete mail across every mailbox in the district, so its credentials ' +
-            'do not travel by email. Change it once you have signed in.'
+            'do not travel by email.',
+          // S5: this used to say "change it once you have signed in" when there was no way to.
+          'That password works for your first sign-in only: the console will ask you to choose ' +
+            `your own (at least 12 characters) before it shows you anything else, so ${o.invitedBy} ` +
+            'will not know it. You can change it again at any time from "Change password" in the sidebar.'
         ],
         note: `If you were not expecting this, contact ${o.invitedBy} directly and do not sign in.`
       }
@@ -824,7 +828,8 @@ export function passwordResetNotice(o: { email: string; resetBy: string }, baseU
       {
         lines: [
           `The new password is not in this email; ${o.resetBy} will pass it to you another way. ` +
-            'Any existing sessions were signed out.'
+            'Any existing sessions were signed out. You will be asked to choose your own password ' +
+            'when you next sign in.'
         ],
         note: `If you did not expect this, contact ${o.resetBy}. A reset you did not request is worth asking about.`
       }

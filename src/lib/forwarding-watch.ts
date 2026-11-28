@@ -13,6 +13,7 @@
  * Pure: no GAM, no DB. The scan script does the I/O and passes the GAM output in.
  */
 import { splitCsv } from './gmaillog';
+import { isConfirmed } from './triage-guards';
 
 export type PersistKind = 'forward' | 'forwardingaddress' | 'delegate';
 
@@ -128,4 +129,20 @@ export function itemReasons(item: PersistItem): string[] {
   }
   if (item.detail) reasons.push(`Status: ${item.detail}`);
   return reasons;
+}
+
+/**
+ * What a scan does with a stored item it sees again. An external item that had gone inactive and
+ * is back is surfaced again (`reappeared`, so the digest names it), and normally returns to NEW
+ * for triage. A CONFIRMED verdict is `held`: a scheduled job never moves one, so a forward removed
+ * and re-added across two scans cannot drop a confirmed BEC record to NEW, where any RESPONDER
+ * could mark it BENIGN.
+ */
+export function reappearance(
+  prev: { active: boolean; state: string },
+  external: boolean
+): { reappeared: boolean; held: boolean; state: 'NEW' | null } {
+  const reappeared = !prev.active && external;
+  const held = reappeared && isConfirmed(prev.state);
+  return { reappeared, held, state: reappeared && !held ? 'NEW' : null };
 }

@@ -3,6 +3,8 @@
  * disagree about which fields exist or how a form post becomes a settings patch.
  */
 import { FIELDS } from './settings';
+import { executableReason, GAM_EXECUTABLE } from './exec-path';
+import { aiCommandReason } from './ai';
 
 export type Field = (typeof FIELDS)[number];
 
@@ -118,6 +120,62 @@ export function isRequired(f: Field): boolean {
  * Only the fields of one section are in the form, so this must patch, never replace — a
  * full-object write would blank every setting in every other section.
  */
+/**
+ * Why a Settings patch names a program that would be refused when it is run, or null.
+ *
+ * gamPath and the AI CLI program are checked against the exec-path allow-list before every spawn
+ * (assertGamPath, aiCommandReason). Without this the same rule only bit later: an ADMIN saved a
+ * path that will be refused, saw "Saved.", and every GAM job then failed with "Refusing to run
+ * GAM". The patch is refused instead and the reason is shown on the form. A blank gamPath is
+ * refused too (every GAM job would fail); an empty AI program list means "the engine default".
+ */
+export function programSettingsProblem(patch: Record<string, unknown>): string | null {
+  if (typeof patch.gamPath === 'string') {
+    const why = executableReason(patch.gamPath, GAM_EXECUTABLE);
+    if (why) return why;
+  }
+  const ai = patch.ai as { command?: unknown } | undefined;
+  if (ai && Array.isArray(ai.command) && ai.command.length) {
+    const why = aiCommandReason(ai.command.map((x) => String(x)));
+    if (why) return why;
+  }
+  return null;
+}
+
+const HOSTNAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+/**
+ * Why a patch's staff or student domain is not a plain host name, or null.
+ *
+ * S3 review: the staff domain goes unquoted into every sweep's exclusions (`-from:<staff>`) and
+ * into the hand-pick screen's internal-sender test. Saved as `example.org OR`, the suffix read
+ * `-from:example.org OR -subject:"[Phish Alert]" …`, and internal mail was excluded only when it
+ * also carried the first protected subject. A blank student domain is allowed (staff and
+ * students may share one); the staff domain is required and never blanked from a form.
+ *
+ * `current` is the stored domains. A value re-posted unchanged is not judged: refusing it does not
+ * fix it, it only makes the whole tab unsaveable (gamPath, protected subjects, max-to-trash), and
+ * with the staff domain locked once set, a stored value like `@district.org` could then never be
+ * saved past without the host gate. Only a NEW value has to be a plain host name.
+ */
+export function domainSettingsProblem(
+  patch: Record<string, unknown>,
+  current?: Record<string, string | null | undefined> | null
+): string | null {
+  const d = patch.domains as Record<string, unknown> | undefined;
+  if (!d || typeof d !== 'object') return null;
+  for (const key of ['staff', 'students'] as const) {
+    const v = d[key];
+    if (typeof v !== 'string' || v === '') continue;
+    const stored = current?.[key];
+    if (typeof stored === 'string' && stored !== '' && v.trim().toLowerCase() === stored.trim().toLowerCase()) continue;
+    if (!HOSTNAME.test(v)) {
+      return `The ${key === 'staff' ? 'staff' : 'student'} domain must be a plain domain name such as example.org — letters, digits, hyphens and dots only, no spaces — not "${v.slice(0, 80)}".`;
+    }
+  }
+  return null;
+}
+
 export function patchFromForm(section: string, formData: FormData): Record<string, unknown> {
   const next: Record<string, unknown> = {};
   for (const f of fieldsIn(section)) {

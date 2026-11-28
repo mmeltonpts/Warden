@@ -194,6 +194,19 @@ if [[ ! -f "$DROPIN" ]]; then
 # Leave it at 0 until you have run a SCOPE job on this host and read the preview.
 [Service]
 Environment=WARDEN_ALLOW_DESTRUCTIVE=0
+#
+# Per-sweep limits: the same class of host-only gate, never a Settings value. Commented out =
+# the built-in defaults shown. Uncomment to change one, then daemon-reload and restart as above.
+#Environment=WARDEN_SWEEP_MAX_MAILBOXES=500
+#Environment=WARDEN_SWEEP_MAX_PER_MAILBOX=50
+#Environment=WARDEN_SWEEP_MAX_SCOPE_AGE_MIN=60
+# 1 lets an ADMIN turn "Never sweep internal senders" off in Settings, to remove a lure sent FROM
+# a compromised staff or student account, and change the staff domain once it is set (the
+# protection keys on it). Commented out, both are locked.
+#Environment=WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1
+# 1 lets an ADMIN remove a built-in protected subject ([Phish Alert], DO NOT OPEN, Phishing Alert,
+# Heads Up) from Settings, to sweep a lure whose subject contains one. Commented out, they stay.
+#Environment=WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1
 EOF
   chown root:root "$DROPIN"
   chmod 0644 "$DROPIN"

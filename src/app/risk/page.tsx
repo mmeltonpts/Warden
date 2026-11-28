@@ -1,10 +1,14 @@
 import { redirect } from 'next/navigation';
 import { fmtTs } from '@/lib/time';
 import { revalidatePath } from 'next/cache';
+import { WardenRiskState } from '@prisma/client';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { band } from '@/lib/baseline';
 import { getSettings } from '@/lib/settings';
+import { canTransition, parseState, readNote, transitionDetail, triageErrorText } from '@/lib/triage-guards';
+import { checkTarget } from '@/lib/response-actions';
+import { errText } from '@/lib/errors';
 import { PendingButton } from '@/components/PendingButton';
 
 export const dynamic = 'force-dynamic';
@@ -41,11 +45,16 @@ const STATE_LABEL: Record<string, string> = {
 export default async function RiskPage({
   searchParams
 }: {
-  searchParams: Promise<{ state?: string; who?: string }>;
+  searchParams: Promise<{ state?: string; who?: string; error?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  const { state = 'NEW', who = 'all' } = await searchParams;
+  const { state = 'NEW', who = 'all', error } = await searchParams;
+  const errorMsg =
+    triageErrorText(error) ??
+    (error === 'domain'
+      ? 'Nothing was queued. That mailbox is not in a configured staff or student domain, so no account check is run on it.'
+      : null);
 
   const settings = await getSettings(prisma);
   const staffSuffix = `@${settings.domains.staff}`;
@@ -93,20 +102,41 @@ export default async function RiskPage({
       })
     ]);
 
+  /**
+   * One flag, one verdict. The bulk actions below could never reach a confirmed compromise, but
+   * this button let any role, ANALYST included, move one to Benign in a click — and retention
+   * deletes Benign flags, so the evidence went with it. Policy is canTransition in
+   * src/lib/triage-guards.ts: anyone triages, leaving CONFIRMED_COMPROMISE takes an ADMIN and a
+   * reason (kept in the audit row). The write is conditional on the state this page rendered,
+   * so a stale page cannot overwrite a verdict the operator never saw.
+   */
   async function setState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const id = String(formData.get('id'));
-    const next = String(formData.get('state'));
-    await prisma.wardenRiskFlag.update({
-      where: { id },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+    const back = (code: string) => `/risk?${new URLSearchParams({ state, who, error: code }).toString()}`;
+    const id = String(formData.get('id') ?? '');
+    const states = Object.values(WardenRiskState);
+    const from = parseState(formData.get('from'), states);
+    const next = parseState(formData.get('state'), states);
+    if (!from || !next) redirect(back('invalid'));
+    const note = readNote(formData.get('note'));
+    const d = canTransition(u.role, from, next, note);
+    if (!d.ok) {
+      if (d.reason === 'unchanged') return;
+      redirect(back(d.reason));
+    }
+    const res = await prisma.wardenRiskFlag.updateMany({
+      where: { id, state: from },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
+    if (res.count === 0) redirect(back('changed'));
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: `risk:${next}`, target: id }
+      data: { operator: u.email, action: `risk:${next}`, target: id, detail: transitionDetail(from, next, d, note) }
     });
     revalidatePath('/risk');
+    // Clear a stale refusal banner once a change has gone through.
+    if (error) redirect(`/risk?${new URLSearchParams({ state, who }).toString()}`);
   }
 
   /**
@@ -125,23 +155,28 @@ export default async function RiskPage({
     const flag = await prisma.wardenRiskFlag.findUnique({ where: { id } });
     if (!flag) redirect('/risk');
     const cfg = await getSettings(prisma);
-    const domainKey = flag.mailbox.toLowerCase().endsWith(`@${cfg.domains.students.toLowerCase()}`) ? 'students' : 'staff';
+    // Same rule as /accounts: a check is only made for the district's own accounts, exact domain
+    // match — the job it creates is what the account-response panel later acts on.
+    const t = checkTarget(flag.mailbox, cfg.domains);
+    if (!t.ok) redirect(`/risk?${new URLSearchParams({ state, who, error: 'domain' }).toString()}`);
+    const { mailbox, domainKey } = t;
     // Move it to Investigating so the queue shows it is being worked, unless it is already
-    // a confirmed compromise (which this must never downgrade).
+    // a confirmed compromise (which this must never downgrade). Conditional on NEW in the
+    // write itself, not just the read above, so a verdict set in between is not overwritten.
     if (flag.state === 'NEW') {
-      await prisma.wardenRiskFlag.update({
-        where: { id }, data: { state: 'INVESTIGATING', reviewedBy: u.email, reviewedAt: new Date() }
+      await prisma.wardenRiskFlag.updateMany({
+        where: { id, state: 'NEW' }, data: { state: 'INVESTIGATING', reviewedBy: u.email, reviewedAt: new Date() }
       }).catch(() => undefined);
     }
     const job = await prisma.wardenJob.create({
       data: {
         kind: 'ACCOUNT_CHECK', operatorId: u.id, domainKey,
-        argsJson: JSON.stringify({ user: flag.mailbox }), query: flag.mailbox
+        argsJson: JSON.stringify({ user: mailbox }), query: mailbox
       }
     });
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: 'account_check', target: flag.mailbox, detail: `from risk flag (score ${flag.score})` }
-    }).catch(() => undefined);
+      data: { operator: u.email, action: 'account_check', target: mailbox, detail: `from risk flag (score ${flag.score})` }
+    }).catch((e) => console.error(`[warden] audit of account_check on ${mailbox} failed: ${errText(e)}`));
     redirect(`/jobs/${job.id}`);
   }
 
@@ -159,8 +194,10 @@ export default async function RiskPage({
     const st = String(formData.get('state') ?? 'NEW');
     const w = String(formData.get('who') ?? 'all');
     const cfg = await getSettings(prisma);
-    const stuSfx = `@${cfg.domains.students.toLowerCase()}`;
-    const stateW = st === 'ALL' ? {} : { state: st as never };
+    // A posted tab value goes into a Prisma where clause: validate it, never `as never`.
+    const stParsed = st === 'ALL' ? null : parseState(st, Object.values(WardenRiskState));
+    if (st !== 'ALL' && !stParsed) redirect(`/risk?${new URLSearchParams({ error: 'invalid' }).toString()}`);
+    const stateW = stParsed ? { state: stParsed } : {};
     const audW =
       w === 'students' ? { mailbox: { endsWith: `@${cfg.domains.students}` } }
       : w === 'staff' ? { mailbox: { endsWith: `@${cfg.domains.staff}` } }
@@ -179,17 +216,26 @@ export default async function RiskPage({
       where: { ...stateW, ...audW, state: 'NEW', mailbox: { in: mailboxes } },
       data: { state: 'INVESTIGATING', reviewedBy: u.email, reviewedAt: new Date() }
     });
-    let firstJob = '';
+    // Same rule as /accounts for every mailbox (exact configured domain); one outside it is
+    // skipped and counted, not checked.
+    let queued = 0;
+    let skipped = 0;
     for (const mb of mailboxes) {
-      const domainKey = mb.toLowerCase().endsWith(stuSfx) ? 'students' : 'staff';
-      const job = await prisma.wardenJob.create({
-        data: { kind: 'ACCOUNT_CHECK', operatorId: u.id, domainKey, argsJson: JSON.stringify({ user: mb }), query: mb }
+      const t = checkTarget(mb, cfg.domains);
+      if (!t.ok) { skipped++; continue; }
+      await prisma.wardenJob.create({
+        data: { kind: 'ACCOUNT_CHECK', operatorId: u.id, domainKey: t.domainKey, argsJson: JSON.stringify({ user: t.mailbox }), query: t.mailbox }
       });
-      if (!firstJob) firstJob = job.id;
+      queued++;
     }
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: 'account_check_bulk', target: `${mailboxes.length} accounts`, detail: `risk view state=${st} who=${w}${byMb.size > MAX ? ` (capped from ${byMb.size})` : ''}` }
-    }).catch(() => undefined);
+      data: {
+        operator: u.email, action: 'account_check_bulk', target: `${queued} accounts`,
+        detail:
+          `risk view state=${st} who=${w}${byMb.size > MAX ? ` (capped from ${byMb.size})` : ''}` +
+          `${skipped ? `; ${skipped} outside the configured domains skipped` : ''}`
+      }
+    }).catch((e) => console.error(`[warden] audit of account_check_bulk failed: ${errText(e)}`));
     redirect('/jobs');
   }
 
@@ -364,6 +410,12 @@ export default async function RiskPage({
           )}
         </div>
       </header>
+
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
 
       {baselineCount > 0 && matureCount < baselineCount * 0.5 && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--warning) / 0.4)' }}>
@@ -624,22 +676,53 @@ export default async function RiskPage({
                           Investigate
                         </PendingButton>
                       </form>
-                      <div className="flex flex-wrap gap-1">
-                        {(['INVESTIGATING', 'CONFIRMED_COMPROMISE', 'BENIGN'] as const).map((s) => (
-                          <form key={s} action={setState}>
-                            <input type="hidden" name="id" value={f.id} />
-                            <input type="hidden" name="state" value={s} />
-                            <button
-                              className={`btn px-2 py-1 text-xs ${
-                                s === 'CONFIRMED_COMPROMISE' ? 'btn-verdict' : ''
-                              }`}
-                              disabled={f.state === s}
-                            >
-                              {STATE_LABEL[s]}
-                            </button>
-                          </form>
-                        ))}
-                      </div>
+                      {/* `from` is the state shown here; setState writes only if the row is
+                          still in it. A confirmed row needs an ADMIN and a reason to move. */}
+                      {f.state === 'CONFIRMED_COMPROMISE' ? (
+                        user.role === 'ADMIN' ? (
+                          <details className="text-xs">
+                            <summary className="cursor-pointer text-text-muted">Change confirmed verdict&hellip;</summary>
+                            <form action={setState} className="mt-1 space-y-1">
+                              <input type="hidden" name="id" value={f.id} />
+                              <input type="hidden" name="from" value={f.state} />
+                              <input
+                                name="note" required maxLength={500}
+                                placeholder="Why — kept in the audit log"
+                                className="w-full rounded border bg-bg-elevated px-2 py-1 text-xs"
+                              />
+                              <div className="flex flex-wrap gap-1">
+                                {(['INVESTIGATING', 'BENIGN'] as const).map((s) => (
+                                  <button key={s} name="state" value={s} className="btn px-2 py-1 text-xs">
+                                    {STATE_LABEL[s]}
+                                  </button>
+                                ))}
+                              </div>
+                            </form>
+                          </details>
+                        ) : (
+                          <div className="text-xs text-text-muted">
+                            Confirmed &mdash; only an ADMIN can change this, with a note.
+                          </div>
+                        )
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {(['INVESTIGATING', 'CONFIRMED_COMPROMISE', 'BENIGN'] as const).map((s) => (
+                            <form key={s} action={setState}>
+                              <input type="hidden" name="id" value={f.id} />
+                              <input type="hidden" name="from" value={f.state} />
+                              <input type="hidden" name="state" value={s} />
+                              <button
+                                className={`btn px-2 py-1 text-xs ${
+                                  s === 'CONFIRMED_COMPROMISE' ? 'btn-verdict' : ''
+                                }`}
+                                disabled={f.state === s}
+                              >
+                                {STATE_LABEL[s]}
+                              </button>
+                            </form>
+                          ))}
+                        </div>
+                      )}
                       <div className="mt-1 text-xs text-text-muted">
                         <a href={`/accounts?user=${encodeURIComponent(f.mailbox)}`} className="underline">account</a>
                         {f.reviewedBy && <> &middot; {STATE_LABEL[f.state]} &middot; {f.reviewedBy.split('@')[0]}</>}

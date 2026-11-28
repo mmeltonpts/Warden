@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { saveSettings } from './settings';
 
 /**
  * Regression: saving one KnowBe4 token wiped the other.
@@ -151,5 +152,53 @@ describe('falconBase accepts the URL Falcon shows', () => {
   it('refuses any host that is not CrowdStrike — the secret must not leave for elsewhere', () => {
     expect(falconBase('https://evil.example.com')).toBeNull();
     expect(falconBase('https://api.crowdstrike.com.evil.example')).toBeNull();
+  });
+});
+
+/**
+ * Review finding: internal-sender protection keys on domains.staff, and an ADMIN could set it to
+ * any host name — sweep or hand-pick within the scope window, then set it back. The Settings and
+ * setup actions refuse first; saveSettings is the backstop for any other caller.
+ */
+describe('saveSettings — a set staff domain is locked unless the host allows internal-sender sweeps', () => {
+  const fake = () => {
+    const upsert = vi.fn(async () => ({}));
+    const audit = vi.fn(async () => ({}));
+    const prisma = {
+      wardenSetting: {
+        findUnique: vi.fn(async () => ({ value: JSON.stringify({ domains: { staff: 'example.org', students: '' } }) })),
+        upsert
+      },
+      wardenAudit: { create: audit }
+    };
+    return { prisma, upsert, audit };
+  };
+
+  it('refuses to move it, and writes nothing', async () => {
+    const f = fake();
+    vi.stubEnv('WARDEN_MASTER_KEY', 'test-master-key-0123456789abcdef');
+    try {
+      await expect(saveSettings(f.prisma as never, { domains: { staff: 'unrelated.example' } } as never, 'admin@example.org'))
+        .rejects.toThrow(/staff domain is locked once it is set/);
+      expect(f.upsert).not.toHaveBeenCalled();
+      expect(f.audit).not.toHaveBeenCalled();
+      // The same value, or anything else, still saves.
+      await saveSettings(f.prisma as never, { domains: { staff: 'example.org' }, theme: 'warden' } as never, 'admin@example.org');
+      expect(f.upsert).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('moves it when the host opens the internal-sender gate', async () => {
+    const f = fake();
+    vi.stubEnv('WARDEN_MASTER_KEY', 'test-master-key-0123456789abcdef');
+    vi.stubEnv('WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS', '1');
+    try {
+      const saved = await saveSettings(f.prisma as never, { domains: { staff: 'example.net' } } as never, 'admin@example.org');
+      expect(saved.domains.staff).toBe('example.net');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

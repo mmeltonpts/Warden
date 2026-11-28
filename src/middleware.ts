@@ -26,10 +26,26 @@ export function isPublicPath(pathname: string): boolean {
   return false;
 }
 
+/**
+ * The pathname, stamped on every request this middleware passes through, for currentUser():
+ * server components cannot otherwise tell which page they render, and an account that must
+ * change its password may reach only /password (security review S5). `set` OVERWRITES a
+ * client-sent value, which is what makes it trustworthy — and why the matcher below no longer
+ * skips dotted paths, where a client-supplied header would have reached the page untouched.
+ * Must equal REQUEST_PATH_HEADER in lib/auth.ts (that file cannot be imported on the edge).
+ */
+export const PATH_HEADER = 'x-warden-path';
+
+function pass(req: NextRequest): NextResponse {
+  const h = new Headers(req.headers);
+  h.set(PATH_HEADER, req.nextUrl.pathname);
+  return NextResponse.next({ request: { headers: h } });
+}
+
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  if (isPublicPath(pathname)) return NextResponse.next();
-  if (req.cookies.get(SESSION_COOKIE)?.value) return NextResponse.next();
+  if (isPublicPath(pathname)) return pass(req);
+  if (req.cookies.get(SESSION_COOKIE)?.value) return pass(req);
 
   // No session cookie. API routes get a JSON 401 (never an HTML redirect); pages go to /login.
   if (pathname.startsWith('/api/')) {
@@ -48,6 +64,9 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  // Apply to everything except Next internals and static files (a dotted final segment).
-  matcher: ['/((?!_next/static|_next/image|favicon.ico|robots.txt|.*\\.[\\w]+$).*)']
+  // Apply to everything except Next's own static assets. Dotted final segments used to be
+  // skipped as "static files", but this app serves none (there is no public/ directory) and
+  // a dynamic id can contain a dot (/alerts/<id>) — such a page then got neither the cookie
+  // backstop nor a trustworthy PATH_HEADER.
+  matcher: ['/((?!_next/static|_next/image|favicon.ico|robots.txt).*)']
 };

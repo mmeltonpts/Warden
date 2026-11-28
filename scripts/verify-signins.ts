@@ -15,14 +15,15 @@
  * Warden never suspends an account or resets a password. This produces a confirmed finding
  * for a person to act on.
  */
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, WardenRiskState } from '@prisma/client';
+import { spareConfirmed } from '../src/lib/triage-guards';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { sendMail, sendMessage, render, getBrand, signInVerifiedClear, signInNeedsReview } from '../src/lib/mailer';
 import { errText } from '../src/lib/errors';
 import { lookupIp, netKey } from '../src/lib/rdap';
 import {
-  makeCode, qualifiesForVerify, parseReplyDecision, hiddenVerdict, verifyVerdict,
-  checkSchedule, nextCheckDue, pastLastCheck, renderVerifyEmail, isPersonReply
+  makeCode, qualifiesForVerify, parseReplyDecision, hiddenVerdict, verifyVerdict, verifyReviewReason,
+  clearEmailState, checkSchedule, nextCheckDue, pastLastCheck, renderVerifyEmail, isPersonReply
 } from '../src/lib/verify';
 import { messageLabels, findReplies, suspiciousFilters, accountScan } from '../src/lib/gam-mailbox';
 import { fmtTs, setDefaultTz } from '../src/lib/time';
@@ -165,6 +166,9 @@ async function main(): Promise<string> {
     let replyExcerpt: string | null = v.replyExcerpt;
     let filterFound: string | null = v.filterFound;
     let mailboxState: string | null = null;
+    // Every check this run could not complete. Each is recorded in `checks` as before, AND passed
+    // to the verdict: without a YES reply, one unread check makes the close REVIEW, never CLEAR.
+    const unchecked: string[] = [];
 
     // 1. A reply from the person.
     try {
@@ -182,6 +186,7 @@ async function main(): Promise<string> {
       }
     } catch (e) {
       addCheck('reply', `could not read the reply mailbox: ${errText(e)}`);
+      unchecked.push('the reply mailbox');
     }
 
     // 2. What happened to the sent email. Only when not already decided by a reply.
@@ -193,8 +198,13 @@ async function main(): Promise<string> {
         addCheck('mailbox', mbVerdict.detail);
         if (mbVerdict.hidden) decided = 'HIDDEN';
       } catch (e) {
+        // messageLabels THROWS on a GAM failure (it used to return null, read as "deleted"). That
+        // must not fall through to an all-clear: it is an unread check, and the verdict hears it.
         addCheck('mailbox', `could not read the mailbox: ${errText(e)}`);
+        unchecked.push('the verification email in their mailbox');
       }
+    } else if (!decided) {
+      unchecked.push('the verification email in their mailbox (no Message-ID was recorded)');
     }
 
     // 3. A filter that hides security mail — flagged whatever the above said.
@@ -207,6 +217,7 @@ async function main(): Promise<string> {
       }
     } catch (e) {
       addCheck('filter', `could not list filters: ${errText(e)}`);
+      unchecked.push('their mail filters');
     }
 
     const closing = decided ?? ((expiring || pastLastCheck(v.sentAt, schedule, now)) ? 'EXPIRED' : null);
@@ -231,9 +242,14 @@ async function main(): Promise<string> {
           addCheck('scan', `account scan failed: ${errText(e)}`);
         }
       }
-      verdict = verifyVerdict({ decided, hideFilter: Boolean(filterFound), scanFindings: scanFindings.length, scanOk });
+      verdict = verifyVerdict({ decided, hideFilter: Boolean(filterFound), scanFindings: scanFindings.length, scanOk, unchecked });
     }
 
+    // What this run saw is always recorded. The state change is a conditional write on SENT —
+    // the state this run read — except for an ALARM. An operator who closed the row by hand while
+    // GAM was running (closeVerify sets EXPIRED) is overruled by an alarm, never the other way
+    // round: a stale snapshot may escalate a row, but never quietly replace a person's decision
+    // with a calmer one.
     await prisma.wardenSignInVerify.update({
       where: { id: v.id },
       data: {
@@ -241,9 +257,19 @@ async function main(): Promise<string> {
         checks: JSON.stringify(checks.slice(-20)),
         replyExcerpt,
         filterFound,
-        ...(closing ? { state: closing, closedAt: now } : {})
+        ...(closing && verdict === 'ALARM' ? { state: closing, closedAt: now } : {})
       }
     });
+    if (closing && verdict !== 'ALARM') {
+      const w = await prisma.wardenSignInVerify.updateMany({
+        where: { id: v.id, state: 'SENT' },
+        data: { state: closing, closedAt: now }
+      });
+      if (w.count === 0) {
+        console.log(`verify ${v.code}: closed by hand while this run was checking; its ${verdict ?? closing} result is not written over that`);
+        continue;
+      }
+    }
 
     if (decided === 'DENIED') denied++;
     else if (decided === 'HIDDEN') hidden++;
@@ -288,8 +314,26 @@ async function main(): Promise<string> {
 
     if (verdict === 'ALARM') {
       // A denial, a hidden email, a hide-the-warnings filter, or persistence the scan found.
+      // Pull the flag back into the queue — but never out of CONFIRMED_COMPROMISE. That used to be
+      // an unconditional update: a flag a responder had confirmed dropped to INVESTIGATING, where
+      // any role could clear it in one click and retention then deleted it (S7 review). A job has
+      // no person, so it passes role null and spareConfirmed keeps every confirmed row out.
       if (v.riskFlagId) {
-        await prisma.wardenRiskFlag.update({ where: { id: v.riskFlagId }, data: { state: 'INVESTIGATING' } }).catch(() => undefined);
+        const up = await prisma.wardenRiskFlag.updateMany({
+          where: { id: v.riskFlagId, ...spareConfirmed(Object.values(WardenRiskState), null) },
+          data: { state: 'INVESTIGATING' }
+        }).catch((e) => {
+          console.error(`verify ${v.code}: flag ${v.riskFlagId} not moved to INVESTIGATING: ${errText(e)}`);
+          return null;
+        });
+        if (up && up.count === 0) {
+          await prisma.wardenAudit.create({
+            data: {
+              operator: 'system:verify', action: 'flag_alarm_HELD', target: v.mailbox,
+              detail: `verification ${v.code} raised an ALARM; flag ${v.riskFlagId} left as it was (already confirmed, or gone)`
+            }
+          }).catch((e) => console.error(`verify ${v.code}: audit of flag_alarm_HELD failed: ${errText(e)}`));
+        }
       }
       const why = decided === 'DENIED'
         ? 'The person replied that this sign-in was NOT them.'
@@ -325,13 +369,13 @@ async function main(): Promise<string> {
       const replyLine = decided === 'CONFIRMED_YES'
         ? 'Reply: the person confirmed it was them.'
         : 'Reply: none received, but nothing suspicious was found.';
-      const emailState = mailboxState ?? (decided === 'CONFIRMED_YES' ? 'confirmed by the reply' : 'left in the inbox');
+      const emailState = clearEmailState(mailboxState, decided);
       const scanLine = !cfg.scanAccount ? 'not run (scanning is off)' : scanOk ? 'clean — no forwarding, delegates or mail-capable grants' : 'could not complete';
       const msg = signInVerifiedClear({ mailbox: v.mailbox, signInTs: fmtTs(v.signInTs), network: net, replyLine, emailState, scanLine }, s.consoleUrl);
       await sendMessage(s.mail, to, msg, { throttleKey: `sv-clear-${v.id}` })
         .catch((e) => console.error('verify all-clear mail failed:', errText(e)));
     } else if (verdict === 'REVIEW' && cfg.notifyOnReview) {
-      const reason = 'Nobody confirmed this sign-in and the account scan could not complete, so it could not be cleared automatically.';
+      const reason = verifyReviewReason({ scanOk, unchecked });
       const msg = signInNeedsReview({ mailbox: v.mailbox, signInTs: fmtTs(v.signInTs), network: net, reason, replyExcerpt }, s.consoleUrl);
       await sendMessage(s.mail, to, msg, { throttleKey: `sv-review-${v.id}` })
         .catch((e) => console.error('verify needs-review mail failed:', errText(e)));

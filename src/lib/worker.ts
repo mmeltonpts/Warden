@@ -17,34 +17,127 @@ import { isOwnTraffic } from './hunt';
 import { sendMail, sweepNotice, verifyAlert } from './mailer';
 import { errText } from './errors';
 import {
-  runScope, runSweep, runVerify, parseSweepResult, assertSweepSafe,
+  runScope, runSweepInMailboxes, runVerify, parseSweepResult, assertSweepSafe,
   protectiveSuffix, ACCOUNT_CHECKS, flagsFromAccountCheck, parseAccountCheck,
   UnsafeQueryError, DestructiveDisabledError, LOG_DIR, labelSwept, sweptMailboxes, sweptMailboxCounts,
   runTrashSelected, verifyTrashedIds, assertGamPath, type TrashItem
 } from './gam';
-import { protectedFindingReason } from './sweep-gate';
+import {
+  protectedFindingReason, enforceSweepProtections, scopeShape, sweepTargetMailboxes, sweepLimits, sweepPrerequisiteReason,
+  unprotectedBuiltInSubjects, BARE_ADDRESS, inDomain, namesDomain
+} from './sweep-gate';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
 type G = typeof globalThis & { wardenWorker?: { running: boolean; stop: boolean } };
 const g = globalThis as G;
 
-/** Parse a GAM `print messages` CSV into finding rows. */
-export function parseMessagesCsv(text: string) {
+const ADDRESS = /[\w.\-+]+@[\w.\-]+/;
+
+/**
+ * A best-effort reading of the address in a raw From header, for display — NOT what decides
+ * whether a finding is an internal sender (that is findingSender + sweep-gate's
+ * internalSenderReason).
+ *
+ * S3 review: the first address-like token used to win, so the display name decided it.
+ * `"helpdesk@district.example" <evil@attacker.example>` parsed as the district's own help desk.
+ * Quoted strings and (comments) are dropped first, then the LAST `<addr>` wins. Review of that
+ * fix: the stripping regexes can be desynchronised by an unbalanced `"`, so an ambiguous header
+ * (`a " <evil@attacker.example> (" <helpdesk@example.org>)`) still reads as the help desk here.
+ * That is why nothing protective is decided from this function any more.
+ */
+export function senderAddress(from: string | null | undefined): string | null {
+  const unquoted = String(from ?? '')
+    .replace(/"(?:[^"\\]|\\.)*"/g, ' ')
+    .replace(/\((?:[^()\\]|\\.)*\)/g, ' ');
+  const angled = [...unquoted.matchAll(/<([^<>]*)>/g)];
+  for (let i = angled.length - 1; i >= 0; i--) {
+    const m = angled[i][1].match(ADDRESS);
+    if (m) return m[0].toLowerCase();
+  }
+  const bare = unquoted.match(ADDRESS);
+  return bare ? bare[0].toLowerCase() : null;
+}
+
+/** RFC 5321's limit on a path; anything longer is not one address. */
+const MAX_ADDRESS = 254;
+/** How much of an unreadable From is kept. `sender` is indexed, and a btree entry has a size limit. */
+const RAW_FROM_MAX = 300;
+
+/**
+ * The From header when it names exactly ONE address, unambiguously: a bare `addr`, or
+ * `display <addr>` with the angle-addr at the very end and no other `<` or `>` anywhere. The display
+ * may repeat that same address but name no other — `"helpdesk@district" <evil@attacker>` is two
+ * addresses, and which one is real is exactly the guess this refuses to make.
+ */
+function singleAddress(raw: string): { addr: string; display: string } | null {
+  let display = '';
+  let addr = raw;
+  const m = /^([^<>]*)<([^<>]*)>$/.exec(raw);
+  if (m) {
+    display = m[1];
+    addr = m[2].trim();
+  } else if (/[<>]/.test(raw)) {
+    return null;
+  }
+  addr = addr.toLowerCase();
+  if (addr.length > MAX_ADDRESS || !BARE_ADDRESS.test(addr)) return null;
+  if (display.toLowerCase().split(addr).join('').includes('@')) return null;
+  return { addr, display };
+}
+
+/**
+ * What a finding stores as its sender, from the raw From header GAM printed (the Gmail API returns
+ * it RFC 2047-decoded, so it holds whatever text the sender chose).
+ *
+ *   - exactly one unambiguous address (singleAddress): that address, lower-cased. This is the only
+ *     form internalSenderReason can ever read as internal.
+ *   - anything else: `From: <the header>`, capped. Never internal — and that is the point (review
+ *     finding): `a " <evil@attacker.example> (" <helpdesk@example.org>)` parsed as the help desk
+ *     once its quotes and comments were stripped, so an external lure was protected, left off the
+ *     sweep's mailbox list and refused by hand-pick. An external sender's real address is always
+ *     somewhere in the header, so it cannot make a header read as one internal address.
+ *   - one external address whose display name names the staff domain (`"example.org IT"
+ *     <evil@attacker.example>`) is kept as `From: …` too, when `staff` is given, so the sweep gate can
+ *     see that `-from:<staff>` may spare it (sweep-gate querySweepMaySkip).
+ */
+export function findingSender(from: string | null | undefined, staff?: string | null): string | null {
+  const raw = String(from ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return null;
+  const one = singleAddress(raw);
+  const domain = one ? one.addr.slice(one.addr.lastIndexOf('@') + 1) : '';
+  const nameSpeaksForStaff = Boolean(one && staff && !inDomain(domain, staff) && namesDomain(one.display, staff));
+  if (one && !nameSpeaksForStaff) return one.addr;
+  return `From: ${raw.length > RAW_FROM_MAX ? `${raw.slice(0, RAW_FROM_MAX)}…` : raw}`;
+}
+
+/** One message from a `print messages` CSV, as a finding row stores it. */
+export interface MessageRow {
+  mailbox: string | null;
+  msgId: string | null;
+  sender: string | null;
+  subject: string | null;
+  dateHdr: string | null;
+  labels: string | null;
+}
+
+/**
+ * Parse a GAM `print messages` CSV into finding rows. `staff` (the staff domain) lets findingSender
+ * keep the raw From of an external sender whose display name names the district.
+ */
+export function parseMessagesCsv(text: string, staff?: string | null): MessageRow[] {
   const lines = text.split(/\r?\n/).filter(Boolean);
   if (lines.length < 2) return [];
   const header = splitCsv(lines[0]);
   const idx = (n: string) => header.indexOf(n);
-  const out: Array<Record<string, string | null>> = [];
+  const out: MessageRow[] = [];
   for (let i = 1; i < lines.length; i++) {
     const c = splitCsv(lines[i]);
     if (c.length < 2) continue;
-    const from = c[idx('From')] ?? '';
-    const m = from.match(/[\w.\-+]+@[\w.\-]+/);
     out.push({
       mailbox: c[idx('User')] ?? null,
       msgId: c[idx('id')] ?? null,
-      sender: m ? m[0].toLowerCase() : null,
+      sender: findingSender(c[idx('From')], staff),
       subject: c[idx('Subject')] ?? null,
       dateHdr: c[idx('Date')] ?? null,
       labels: idx('Labels') >= 0 ? c[idx('Labels')] ?? null : null
@@ -108,22 +201,36 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
    * telling admins about the attack. The sweep always excluded them (internal sender), so
    * nothing was ever at risk, but they inflated every count and buried the real copies.
    *
-   * Only Warden's own traffic is dropped. [Phish Alert] report copies stay visible: they
-   * are the record of who reported, and the sweep already spares them by subject.
+   * They are FLAGGED (ownTraffic) and left out of the counts, not dropped. Both tests read fields
+   * the sender writes — an "[INTERNAL] Warden:" subject, or Warden's address in the From — so
+   * dropping them let a lure dressed as a Warden notice vanish from the sweep's mailbox list and
+   * from the pick list (S3 review). Stored, they are measured like any other row: protected only
+   * if they really come from an internal sender. [Phish Alert] report copies stay visible as
+   * ordinary rows: they are the record of who reported, and the sweep spares them by subject.
    */
   const text = await readOutput(r.logPath);
   // Only a run that claims completion is held to the output check; a killed run is already
   // INCOMPLETE and its truncated file is expected.
   const bad = r.completed ? messagesOutputReason(text) : null;
-  const rows = parseMessagesCsv(text).filter(
-    (x) => !isOwnTraffic({ from: String(x.sender ?? ''), subject: x.subject ?? null }, { wardenFrom: s.mail?.from, protectedSubjects: [] })
-  );
+  const rows = parseMessagesCsv(text, s.domains?.staff).map((x) => ({
+    ...x,
+    // Only a sender that is one unambiguous address can say "this is Warden's": a `From: <raw>`
+    // sender may carry Warden's address in its display name, and ownTraffic hides a row from the
+    // counts, so an ambiguous header is never hidden on its From.
+    ownTraffic: isOwnTraffic(
+      { from: BARE_ADDRESS.test(String(x.sender ?? '')) ? String(x.sender) : '', subject: x.subject ?? null },
+      { wardenFrom: s.mail?.from, protectedSubjects: [] }
+    )
+  }));
   if (rows.length) {
     await prisma.wardenFinding.createMany({
       data: rows.map((x) => ({ ...x, jobId: job.id })) as never
     });
   }
-  const boxes = new Set(rows.map((x) => x.mailbox)).size;
+  const counted = rows.filter((x) => !x.ownTraffic);
+  const own = rows.length - counted.length;
+  const boxes = new Set(counted.map((x) => x.mailbox)).size;
+  const ownNote = own ? ` (plus ${own} of Warden's own notifications, not counted)` : '';
 
   // Scope is read-only, but it is a full-text search across every mailbox in a domain and
   // it leaves no other trace. "Who ran a query against all 1,363 staff mailboxes last
@@ -137,8 +244,8 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
       action: 'scope',
       target: s.domains[job.domainKey],
       query: job.query,
-      resultCount: rows.length,
-      detail: `${rows.length} messages across ${boxes} mailboxes${r.timedOut ? ' (TIMED OUT — partial)' : bad ? ' (OUTPUT UNREADABLE — not a measurement)' : ''}`
+      resultCount: counted.length,
+      detail: `${counted.length} messages across ${boxes} mailboxes${ownNote}${r.timedOut ? ' (TIMED OUT — partial)' : bad ? ' (OUTPUT UNREADABLE — not a measurement)' : ''}`
     }
   }).catch(() => undefined);
 
@@ -151,12 +258,12 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
     completed: r.completed && !bad,
     logPath: r.logPath,
     summary: r.timedOut
-      ? `TIMED OUT after ${s.scanTimeoutSeconds}s — ${rows.length} messages captured before the cutoff. This is a floor, not a total.`
+      ? `TIMED OUT after ${s.scanTimeoutSeconds}s — ${counted.length} messages captured before the cutoff. This is a floor, not a total.`
       : !r.completed
-        ? `GAM exited ${r.exitCode} — ${rows.length} messages captured before it stopped. This is a floor, not a total.`
+        ? `GAM exited ${r.exitCode} — ${counted.length} messages captured before it stopped. This is a floor, not a total.`
         : bad
           ? `GAM finished but its output could not be read as a message list (${bad}). This is not a measurement — re-run the scope.`
-          : `${rows.length} messages across ${boxes} mailboxes`
+          : `${counted.length} messages across ${boxes} mailboxes${ownNote}`
   };
 }
 
@@ -234,12 +341,29 @@ async function resolvePicks(
   return { items, skipped };
 }
 
+/**
+ * Said in the audit row and summary of any sweep run with a responder protection lifted, so
+ * "was responder protection on for this sweep?" is answerable afterwards. Internal senders are
+ * unprotected only when the host allows it (WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1) and an ADMIN
+ * turned the protection off; a built-in subject only when the host allows it
+ * (WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1) and an ADMIN removed it from the list.
+ */
+function internalSenderNote(s: WardenSettings): string {
+  const lifted = unprotectedBuiltInSubjects(s);
+  return (
+    (s.protectInternalSenders ? '' : ' — INTERNAL SENDERS NOT PROTECTED (host allows it; Settings has it off)') +
+    (lifted.length ? ` — BUILT-IN SUBJECTS NOT PROTECTED: ${lifted.join(', ')} (host allows it; Settings removed them)` : '')
+  );
+}
+
 async function doTrashSelected(
   job: { id: string; domainKey: string; operatorId: string },
   picks: { items: TrashItem[]; skipped: string[] },
-  reason: string
+  reason: string,
+  // The settings the picks were screened with, so the trash, the audit row and that screening
+  // all describe the same rules — not a second read that a settings change could split from it.
+  s: WardenSettings
 ) {
-  const s = await getSettings(prisma);
   const res = await runTrashSelected(s, picks.items);
 
   // Read back by id. GAM's exit code says the trash call succeeded; this says the message is in
@@ -267,6 +391,7 @@ async function doTrashSelected(
         `${ver.checked} confirmed in Trash by id` +
         (problems ? ` — ${problems}` : '') +
         skippedNote +
+        internalSenderNote(s) +
         (reason ? ` — reason: ${reason}` : '')
     }
   }).catch(() => undefined);
@@ -286,15 +411,61 @@ async function doTrashSelected(
     completed,
     logPath: '',
     summary: completed
-      ? `trashed ${res.trashed} hand-picked message(s) across ${res.mailboxes} mailbox(es), all confirmed in Trash by id${labelNote}${skippedNote}${reason ? ` — ${reason}` : ''}${noteUsers}`
-      : `PARTIAL — ${res.trashed}/${res.requested} trashed; ${problems}. Re-run for the mailboxes that failed.${skippedNote}${noteUsers}`
+      ? `trashed ${res.trashed} hand-picked message(s) across ${res.mailboxes} mailbox(es), all confirmed in Trash by id${labelNote}${skippedNote}${reason ? ` — ${reason}` : ''}${noteUsers}${internalSenderNote(s)}`
+      : `PARTIAL — ${res.trashed}/${res.requested} trashed; ${problems}. Re-run for the mailboxes that failed.${skippedNote}${noteUsers}${internalSenderNote(s)}`
   };
+}
+
+/**
+ * Re-measure a query sweep against the scope it was created from, at EXECUTION — the action that
+ * queued it checked the same things, but a queued job must not outlive a settings or env change,
+ * and the worker never trusts that a row says what the form said. Returns the mailboxes the sweep
+ * may act in: the scope's, and only the scope's.
+ *
+ * S3: nothing capped how far one sweep reached. A query that slipped past the narrowing rules
+ * could trash up to `maxToTrashPerMailbox` in every mailbox in a domain (1,360 staff or 6,300
+ * students), and an ADMIN could raise that number without limit. Now the parent scope must be a
+ * completed SCOPE of this same query and domain (otherwise its counts measure something else),
+ * and its sweepable findings must fit the per-sweep ceilings. Over a ceiling is REFUSED before
+ * GAM runs — never a sweep that quietly stops short.
+ *
+ * S3 follow-up: the ceiling was measured on the scope, but GAM then re-ran the query domain-wide,
+ * so an old scope of a query whose matches grow (`subject:the after:<today>`: 3 mailboxes at
+ * 00:05) could sweep the whole domain at 17:00. The sweep is now pointed at the scope's own
+ * mailboxes (sweepTargetMailboxes → runSweepInMailboxes), and the scope must have finished within
+ * the host's age window — measured when the operator confirmed (the job's createdAt), with a hard
+ * bound at execution (queuedSweepAgeReason), so queueing behind a long scan does not refuse it.
+ */
+async function measureSweepAgainstScope(
+  job: { domainKey: string; query: string | null; parentId: string | null; createdAt?: Date | null },
+  s: WardenSettings
+): Promise<string[]> {
+  if (!job.parentId) {
+    throw new UnsafeQueryError('Sweep refused: it is not attached to a scope, so nothing has measured what it would touch.');
+  }
+  const parent = await prisma.wardenJob.findUnique({ where: { id: job.parentId } });
+  if (parent && (parent.query !== job.query || parent.domainKey !== job.domainKey)) {
+    throw new UnsafeQueryError(
+      "Sweep refused: its query or domain differs from the scope it was created from, so the scope's counts do not measure it."
+    );
+  }
+  const rows = await prisma.wardenFinding.findMany({
+    where: { jobId: job.parentId },
+    select: { mailbox: true, sender: true, subject: true }
+  });
+  // A job row without a creation time (never from the database) is measured at execution.
+  const why = sweepPrerequisiteReason(parent, rows.length, scopeShape(rows, s), sweepLimits(s), new Date(), job.createdAt ?? null);
+  if (why) throw new UnsafeQueryError(`Sweep refused: ${why}`);
+  return sweepTargetMailboxes(rows, s);
 }
 
 async function doSweep(job: {
   id: string; domainKey: string; query: string | null; operatorId: string; argsJson: string | null; parentId: string | null;
+  createdAt?: Date | null;
 }) {
-  const s = await getSettings(prisma);
+  // Applied here as well as in getSettings: this is the call that reaches GAM, so it does not rely
+  // on its caller for the responder protections or the per-mailbox ceiling (`max_to_trash`).
+  const s = enforceSweepProtections(await getSettings(prisma));
 
   // Hand-picked mode: the operator ticked exact messages on a scope result, so the job carries
   // finding ids instead of a query. Those are resolved and screened here (resolvePicks), then
@@ -305,18 +476,21 @@ async function doSweep(job: {
     try { parsed = JSON.parse(job.argsJson); } catch { /* malformed argsJson: fall through to the query path, which refuses an empty query */ }
     const reason = typeof parsed?.reason === 'string' ? parsed.reason : '';
     if (Array.isArray(parsed?.findingIds) && parsed.findingIds.length) {
-      return await doTrashSelected(job, await resolvePicks(job, parsed.findingIds.map(String), s), reason);
+      return await doTrashSelected(job, await resolvePicks(job, parsed.findingIds.map(String), s), reason, s);
     }
     // Shape queued by v0.1.23 and earlier: resolved (mailbox, id) pairs. Honoured so a job that was
     // waiting through the deploy runs, but it cannot be re-screened, so new jobs never use it.
     if (Array.isArray(parsed?.items) && parsed.items.length) {
-      return await doTrashSelected(job, { items: parsed.items as TrashItem[], skipped: [] }, reason);
+      return await doTrashSelected(job, { items: parsed.items as TrashItem[], skipped: [] }, reason, s);
     }
   }
 
   const q = job.query ?? '';
   assertSweepSafe(q, s); // throws UnsafeQueryError -> REFUSED, never reaches GAM
-  const r = await runSweep(s, job.domainKey, q, job.id);
+  // Same: too old, or over a per-sweep ceiling, is REFUSED, not truncated. What comes back is the
+  // only set of mailboxes GAM is given — never the domain.
+  const targets = await measureSweepAgainstScope(job, s);
+  const r = await runSweepInMailboxes(s, targets, q, job.id);
   const out = await readOutput(r.logPath);
   const { trashed, mailboxes } = parseSweepResult(out);
 
@@ -333,7 +507,9 @@ async function doSweep(job: {
       target: s.domains[job.domainKey],
       query: `${q} ${protectiveSuffix(s)}`.trim(),
       resultCount: trashed,
-      detail: `trashed ${trashed} across ${mailboxes} mailboxes; ${lab.detail}`
+      detail:
+        `trashed ${trashed} across ${mailboxes} mailboxes, of the ${targets.length} the scope measured ` +
+        `(no others were searched); ${lab.detail}${internalSenderNote(s)}`
     }
   });
 
@@ -373,8 +549,8 @@ async function doSweep(job: {
     logPath: r.logPath,
     summary:
       r.completed
-        ? `trashed ${trashed} messages across ${mailboxes} mailboxes — ${lab.ok ? (lab.labelled ? `${lab.labelled} marked with the warning label` : 'warning label applied') : lab.detail} — verify queued${noteUsers}`
-        : `PARTIAL SWEEP — GAM ${r.timedOut ? 'was killed at the timeout' : `exited ${r.exitCode}`} after trashing ${trashed} messages across ${mailboxes} mailboxes. Mail matching this query may remain. The verify will say what is left.${noteUsers}`
+        ? `trashed ${trashed} messages across ${mailboxes} mailboxes — ${lab.ok ? (lab.labelled ? `${lab.labelled} marked with the warning label` : 'warning label applied') : lab.detail} — verify queued${noteUsers}${internalSenderNote(s)}`
+        : `PARTIAL SWEEP — GAM ${r.timedOut ? 'was killed at the timeout' : `exited ${r.exitCode}`} after trashing ${trashed} messages across ${mailboxes} mailboxes. Mail matching this query may remain. The verify will say what is left.${noteUsers}${internalSenderNote(s)}`
   };
 }
 
@@ -385,7 +561,7 @@ async function doVerify(job: {
   const r = await runVerify(s, job.domainKey, job.query ?? '', job.id);
   const text = await readOutput(r.logPath);
   const bad = r.completed ? messagesOutputReason(text) : null;
-  const rows = parseMessagesCsv(text);
+  const rows = parseMessagesCsv(text, s.domains?.staff);
   if (rows.length) {
     await prisma.wardenFinding.createMany({
       data: rows.map((x) => ({ ...x, jobId: job.id })) as never

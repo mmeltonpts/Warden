@@ -29,14 +29,18 @@ async function main() {
       email,
       displayName: email.split('@')[0],
       passwordHash: await bcrypt.hash(password, 12),
-      role: 'ADMIN'
+      role: 'ADMIN',
+      // The password is about to sit in this terminal's scrollback (and maybe a session log),
+      // so it is good for one sign-in: the console forces a change before anything else (S5).
+      mustChangePassword: true
     }
   });
   await prisma.wardenAudit.create({ data: { operator: 'host-shell', action: 'user_create', target: email, detail: 'role ADMIN via seed-admin.ts' } });
   console.log('\n  Warden admin created');
   console.log(`  email:    ${email}`);
   console.log(`  password: ${password}`);
-  console.log('  Change it after first sign-in. This is the only time it is shown.\n');
+  console.log('  This is the only time it is shown, and it works for one sign-in: the console');
+  console.log('  will ask you to choose your own password (12+ characters) before anything else.\n');
 }
 
 main().finally(() => prisma.$disconnect());

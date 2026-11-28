@@ -5,6 +5,8 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { sendMail } from '@/lib/mailer';
+import { safeBackPath } from '@/lib/triage-guards';
+import { errText } from '@/lib/errors';
 import { PendingButton } from '@/components/PendingButton';
 
 export const dynamic = 'force-dynamic';
@@ -23,7 +25,8 @@ async function sendNotice(formData: FormData) {
   const u = await currentUser();
   if (!u || u.role === 'ANALYST') redirect('/login');
   const id = String(formData.get('id') ?? '');
-  const back = String(formData.get('back') ?? '/verify?tab=students');
+  // `back` comes from the form, so it is only ever a same-site path — never '//host' or '/\host'.
+  const back = safeBackPath(formData.get('back'), '/verify?tab=students');
   const n = await prisma.wardenStudentVpnNotice.findUnique({ where: { id } });
   if (!n || n.state !== 'QUEUED') redirect(back);
   const cfg = await getSettings(prisma);
@@ -52,23 +55,45 @@ async function dismissNotice(formData: FormData) {
   const u = await currentUser();
   if (!u || u.role === 'ANALYST') redirect('/login');
   const id = String(formData.get('id') ?? '');
-  const back = String(formData.get('back') ?? '/verify?tab=students');
-  await prisma.wardenStudentVpnNotice.update({
-    where: { id }, data: { state: 'DISMISSED', reviewedBy: u.email, reviewedAt: new Date(), notes: 'not a violation' }
-  }).catch(() => undefined);
-  await prisma.wardenAudit.create({ data: { operator: u.email, action: 'student_vpn_dismiss', target: id } }).catch(() => undefined);
+  // Same-site only, as in sendNotice.
+  const back = safeBackPath(formData.get('back'), '/verify?tab=students');
+  // Only a notice still QUEUED: a stale page used to overwrite one already SENT with
+  // "DISMISSED — not a violation", contradicting the notice the student received.
+  const res = await prisma.wardenStudentVpnNotice.updateMany({
+    where: { id, state: 'QUEUED' },
+    data: { state: 'DISMISSED', reviewedBy: u.email, reviewedAt: new Date(), notes: 'not a violation' }
+  });
+  if (res.count) {
+    await prisma.wardenAudit.create({ data: { operator: u.email, action: 'student_vpn_dismiss', target: id } })
+      .catch((e) => console.error(`[warden] audit of student_vpn_dismiss ${id} failed: ${errText(e)}`));
+  }
   revalidatePath('/verify');
   redirect(back);
 }
 
+// Close a verification that is still WAITING. Only a SENT row: the verify job runs every couple
+// of minutes and can flip this row to DENIED or HIDDEN while the page sits open. The old
+// unconditional write then turned that takeover alarm into EXPIRED with no handled note — the
+// note markHandled exists to require — and swallowed any error. Now the write is conditional on
+// SENT, a miss says so instead of looking like success, and a close leaves an audit row.
 async function closeVerify(formData: FormData) {
   'use server';
   const u = await currentUser();
   if (!u || u.role === 'ANALYST') redirect('/login');
   const id = String(formData.get('id') ?? '');
-  await prisma.wardenSignInVerify.update({
-    where: { id }, data: { state: 'EXPIRED', closedAt: new Date(), notes: `closed by ${u.email}` }
-  }).catch(() => undefined);
+  const v = await prisma.wardenSignInVerify.findUnique({ where: { id }, select: { mailbox: true, code: true } });
+  const res = v
+    ? await prisma.wardenSignInVerify.updateMany({
+        where: { id, state: 'SENT' }, data: { state: 'EXPIRED', closedAt: new Date(), notes: `closed by ${u.email}` }
+      })
+    : { count: 0 };
+  if (!v || res.count === 0) {
+    revalidatePath('/verify');
+    redirect('/verify?tab=staff&need=reload');
+  }
+  await prisma.wardenAudit.create({
+    data: { operator: u.email, action: 'signin_verify_closed', target: v.mailbox, detail: `${v.code}: closed by hand while waiting (handled another way)` }
+  });
   revalidatePath('/verify');
   redirect('/verify?tab=staff');
 }
@@ -83,14 +108,23 @@ async function markHandled(formData: FormData) {
   const id = String(formData.get('id') ?? '');
   const note = String(formData.get('note') ?? '').trim().slice(0, 500);
   if (!note) redirect(`/verify?tab=staff&need=note#v-${id}`);
-  const v = await prisma.wardenSignInVerify.findUnique({ where: { id } });
-  if (!v || v.handledAt) redirect('/verify?tab=staff');
-  await prisma.wardenSignInVerify.update({
-    where: { id }, data: { handledAt: new Date(), handledBy: u.email, handledNote: note }
+  // Only an open ALARM can be marked handled, and only once — in the write itself, not a read
+  // before it. Review finding: a forged post against a row still SENT set handledAt early, so
+  // when the job later recorded DENIED or HIDDEN the alarm never reached the banner or the
+  // "Needs action" list (both filter on handledAt null): a takeover alarm suppressed before
+  // anyone saw it. The old read-then-write also let a double submit overwrite the first note.
+  const res = await prisma.wardenSignInVerify.updateMany({
+    where: { id, handledAt: null, state: { in: ['DENIED', 'HIDDEN'] } },
+    data: { handledAt: new Date(), handledBy: u.email, handledNote: note }
   });
+  if (res.count === 0) {
+    revalidatePath('/verify');
+    redirect('/verify?tab=staff&need=reload');
+  }
+  const v = await prisma.wardenSignInVerify.findUnique({ where: { id }, select: { mailbox: true, state: true, code: true } });
   await prisma.wardenAudit.create({
-    data: { operator: u.email, action: 'signin_verify_handled', target: v.mailbox, detail: `${v.state} ${v.code}: ${note}` }
-  }).catch(() => undefined);
+    data: { operator: u.email, action: 'signin_verify_handled', target: v?.mailbox ?? id, detail: `${v?.state ?? '?'} ${v?.code ?? id}: ${note}` }
+  }).catch((e) => console.error(`[warden] audit of signin_verify_handled ${id} failed: ${errText(e)}`));
   revalidatePath('/', 'layout');
   redirect('/verify?tab=staff');
 }
@@ -154,6 +188,14 @@ export default async function VerifyPage({
           {!s.signinVerify.enabled && (
             <div className="card text-sm text-text-muted">
               Staff verification is off. Turn it on under <a href="/settings?tab=Verify" className="underline">Settings → Verify</a> (you also need a reply mailbox and email notifications on).
+            </div>
+          )}
+          {need === 'reload' && (
+            <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+              <strong className="text-danger">Nothing was changed — this verification changed state while the page was open, or was already handled.</strong>{' '}
+              The verify job may have recorded a NO reply or a hidden email since you loaded the page, or a colleague
+              recorded a handled note first. Look at it below before doing anything else; a NO or hidden one needs a
+              handled note, not a close, and only a NO or hidden one can be marked handled.
             </div>
           )}
           {denied.length > 0 && (

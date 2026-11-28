@@ -4,6 +4,10 @@ import { fmtTs } from '@/lib/time';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { PendingButton } from '@/components/PendingButton';
+import { WardenRiskState } from '@prisma/client';
+import {
+  canTransition, isConfirmed, parseState, readNote, transitionDetail, triageErrorText
+} from '@/lib/triage-guards';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,11 +33,12 @@ const KIND_LABEL: Record<string, string> = {
 export default async function ForwardingPage({
   searchParams
 }: {
-  searchParams: Promise<{ view?: string }>;
+  searchParams: Promise<{ view?: string; error?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  const { view = 'new' } = await searchParams;
+  const { view = 'new', error } = await searchParams;
+  const errorMsg = triageErrorText(error);
 
   // Views: new (external & NEW), external (all active external), all (everything active).
   const where =
@@ -49,19 +54,41 @@ export default async function ForwardingPage({
     prisma.wardenForwardItem.count({ where: { active: true, external: true } })
   ]);
 
+  /**
+   * Same policy as the other triage tables (canTransition, src/lib/triage-guards.ts). S7 review:
+   * a RESPONDER could move a CONFIRMED_COMPROMISE forward or delegate — the BEC exfil record — to
+   * BENIGN in one click, a stale page overwrote a newer verdict, and an unvalidated state was a
+   * 500 rather than a refusal. Leaving a confirmed verdict now takes an ADMIN and a reason, kept
+   * in the audit row, and the write is conditional on the state this page rendered.
+   */
   async function setState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    if (u.role === 'ANALYST') redirect('/forwarding?error=role');
-    const id = String(formData.get('id'));
-    const next = String(formData.get('state'));
-    await prisma.wardenForwardItem.update({
-      where: { id },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+    const back = (code: string) => `/forwarding?${new URLSearchParams({ view, error: code }).toString()}`;
+    if (u.role === 'ANALYST') redirect(back('role'));
+    const id = String(formData.get('id') ?? '');
+    const states = Object.values(WardenRiskState);
+    const from = parseState(formData.get('from'), states);
+    const next = parseState(formData.get('state'), states);
+    if (!from || !next) redirect(back('invalid'));
+    const note = readNote(formData.get('note'));
+    const d = canTransition(u.role, from, next, note);
+    if (!d.ok) {
+      if (d.reason === 'unchanged') return;
+      redirect(back(d.reason));
+    }
+    const res = await prisma.wardenForwardItem.updateMany({
+      where: { id, state: from },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
-    await prisma.wardenAudit.create({ data: { operator: u.email, action: `forward:${next}`, target: id } });
+    if (res.count === 0) redirect(back('changed'));
+    await prisma.wardenAudit.create({
+      data: { operator: u.email, action: `forward:${next}`, target: id, detail: transitionDetail(from, next, d, note) }
+    });
     revalidatePath('/forwarding');
+    // Clear a stale refusal banner once a change has gone through.
+    if (error) redirect(`/forwarding?${new URLSearchParams({ view }).toString()}`);
   }
 
   const tabs: Array<[string, string]> = [
@@ -81,6 +108,12 @@ export default async function ForwardingPage({
           <span className="text-text-muted">account check</span> panel; this page never removes.
         </p>
       </header>
+
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
 
       <div className="flex flex-wrap gap-1.5 text-xs">
         {tabs.map(([v, label]) => (
@@ -140,21 +173,49 @@ export default async function ForwardingPage({
                       {!it.active && <div className="text-text-muted">removed — {fmtTs(it.lastSeen)}</div>}
                     </td>
                     <td className="td">
-                      <div className="flex flex-wrap gap-1">
-                        {(['INVESTIGATING', 'CONFIRMED_COMPROMISE', 'BENIGN'] as const).map((st) => (
-                          <form key={st} action={setState}>
+                      {/* `from` is the state shown here; setState writes only if the item is still
+                          in it. A confirmed verdict: ADMIN only, with a reason. */}
+                      {isConfirmed(it.state) ? (
+                        user.role === 'ADMIN' ? (
+                          <form action={setState} className="space-y-1">
                             <input type="hidden" name="id" value={it.id} />
-                            <input type="hidden" name="state" value={st} />
-                            <PendingButton
-                              className={`btn px-2 py-1 text-xs ${st === 'CONFIRMED_COMPROMISE' ? 'btn-verdict' : ''}`}
-                              pending="…"
-                              disabled={it.state === st || user.role === 'ANALYST'}
-                            >
-                              {STATE_LABEL[st]}
-                            </PendingButton>
+                            <input type="hidden" name="from" value={it.state} />
+                            <input
+                              name="note" required maxLength={500}
+                              placeholder="Why — kept in the audit log"
+                              className="w-full rounded border bg-bg-elevated px-2 py-1 text-xs"
+                            />
+                            <div className="flex flex-wrap gap-1">
+                              {(['INVESTIGATING', 'BENIGN'] as const).map((st) => (
+                                <button key={st} name="state" value={st} className="btn px-2 py-1 text-xs">
+                                  {STATE_LABEL[st]}
+                                </button>
+                              ))}
+                            </div>
                           </form>
-                        ))}
-                      </div>
+                        ) : (
+                          <div className="text-xs text-text-muted">
+                            Confirmed &mdash; only an ADMIN can change it, with a note.
+                          </div>
+                        )
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {(['INVESTIGATING', 'CONFIRMED_COMPROMISE', 'BENIGN'] as const).map((st) => (
+                            <form key={st} action={setState}>
+                              <input type="hidden" name="id" value={it.id} />
+                              <input type="hidden" name="from" value={it.state} />
+                              <input type="hidden" name="state" value={st} />
+                              <PendingButton
+                                className={`btn px-2 py-1 text-xs ${st === 'CONFIRMED_COMPROMISE' ? 'btn-verdict' : ''}`}
+                                pending="…"
+                                disabled={it.state === st || user.role === 'ANALYST'}
+                              >
+                                {STATE_LABEL[st]}
+                              </PendingButton>
+                            </form>
+                          ))}
+                        </div>
+                      )}
                       <div className="mt-1 text-xs text-text-muted">
                         <a href={`/accounts?user=${encodeURIComponent(it.mailbox)}`} className="underline">
                           account

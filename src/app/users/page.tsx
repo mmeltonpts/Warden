@@ -2,8 +2,9 @@ import { redirect } from 'next/navigation';
 import { fmtTs } from '@/lib/time';
 import { revalidatePath } from 'next/cache';
 import { randomBytes } from 'node:crypto';
-import { currentUser, hashPassword } from '@/lib/auth';
+import { currentUser, hashPassword, passwordIssueRefusal, PASSWORD_PATH } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { errText } from '@/lib/errors';
 import { getSettings } from '@/lib/settings';
 import { sendMail, welcomeNotice, passwordResetNotice } from '@/lib/mailer';
 import { holdOnce, takeOnce } from '@/lib/onetime';
@@ -14,9 +15,9 @@ export const dynamic = 'force-dynamic';
 const ROLES = ['ANALYST', 'RESPONDER', 'ADMIN'] as const;
 
 const ROLE_HELP: Record<string, string> = {
-  ANALYST: 'Read only — scope, triage, view. Cannot sweep.',
-  RESPONDER: 'Can execute sweeps after preview and confirmation.',
-  ADMIN: 'Everything, plus settings and user management.'
+  ANALYST: 'Scope, account checks, triage one item at a time, view. Cannot sweep, act on an account, or change a confirmed verdict.',
+  RESPONDER: 'Plus sweeps after preview and confirmation, bulk triage, and sign-out / revoke / suspend / persistence removal on district accounts.',
+  ADMIN: 'Everything, plus settings, users, password reset and un-suspend, and changing a confirmed verdict (with a reason).'
 };
 
 export default async function UsersPage({
@@ -62,8 +63,13 @@ export default async function UsersPage({
     if (await prisma.wardenUser.findUnique({ where: { email } })) redirect('/users?error=exists');
 
     const password = randomBytes(12).toString('base64url');
+    // mustChangePassword: this admin is about to see the password, so it cannot stay the
+    // owner's password past their first sign-in (security review S5).
     await prisma.wardenUser.create({
-      data: { email, displayName, role: role as never, passwordHash: await hashPassword(password) }
+      data: {
+        email, displayName, role: role as never, passwordHash: await hashPassword(password),
+        mustChangePassword: true
+      }
     });
     await prisma.wardenAudit.create({
       data: { operator: u.email, action: 'user_create', target: email, detail: `role ${role}` }
@@ -81,7 +87,7 @@ export default async function UsersPage({
     // found out the relay was rejecting every message at EHLO.
     const mail = await sendMail(st.mail, [email], msg.subject, msg.text, {
       throttleKey: `welcome-${email}`
-    }).catch((e) => ({ status: 'error' as const, error: (e as Error).message }));
+    }).catch((e) => ({ status: 'error' as const, error: errText(e) }));
     const q = new URLSearchParams({
       created: email,
       t: holdOnce(password),
@@ -150,10 +156,14 @@ export default async function UsersPage({
     const id = String(formData.get('id'));
     const target = await prisma.wardenUser.findUnique({ where: { id } });
     if (!target) redirect('/users');
+    // Your own row: resetting it deleted your session before the new password could render,
+    // locking you out with a password you never saw. Change it yourself instead (S5).
+    if (passwordIssueRefusal('reset', target, u) === 'self') redirect(PASSWORD_PATH);
     const password = randomBytes(12).toString('base64url');
+    // The admin sees this password, so its owner must replace it at next sign-in.
     await prisma.wardenUser.update({
       where: { id },
-      data: { passwordHash: await hashPassword(password) }
+      data: { passwordHash: await hashPassword(password), mustChangePassword: true }
     });
     await prisma.wardenSession.deleteMany({ where: { userId: id } });
     await prisma.wardenAudit.create({
@@ -166,7 +176,7 @@ export default async function UsersPage({
     );
     const mail = await sendMail(st2.mail, [target.email], rmsg.subject, rmsg.text, {
       throttleKey: `reset-${target.email}-${Date.now()}`
-    }).catch((e) => ({ status: 'error' as const, error: (e as Error).message }));
+    }).catch((e) => ({ status: 'error' as const, error: errText(e) }));
     const q = new URLSearchParams({
       created: target.email,
       t: holdOnce(password),
@@ -194,12 +204,18 @@ export default async function UsersPage({
     const id = String(formData.get('id'));
     const target = await prisma.wardenUser.findUnique({ where: { id } });
     if (!target) redirect('/users');
-    if (target.lastLoginAt) redirect('/users?error=hasloggedin');
+    // Your own row first: a re-invite flags the password for change, so currentUser() sends the
+    // redirect that would show it to /password, which wants a current password you never saw.
+    // The /setup admin has no lastLoginAt and is often the only admin, so that click locked the
+    // console until someone ran seed-admin on the host (S5 follow-up).
+    const refusal = passwordIssueRefusal('reinvite', target, u);
+    if (refusal === 'self') redirect(PASSWORD_PATH);
+    if (refusal === 'hasloggedin') redirect('/users?error=hasloggedin');
 
     const password = randomBytes(12).toString('base64url');
     await prisma.wardenUser.update({
       where: { id },
-      data: { passwordHash: await hashPassword(password) }
+      data: { passwordHash: await hashPassword(password), mustChangePassword: true }
     });
     await prisma.wardenAudit.create({
       data: { operator: u.email, action: 'user_reinvite', target: target.email }
@@ -217,7 +233,7 @@ export default async function UsersPage({
     );
     const mail = await sendMail(st.mail, [target.email], msg.subject, msg.text, {
       throttleKey: `reinvite-${target.email}-${Date.now()}`
-    }).catch((e) => ({ status: 'error' as const, error: (e as Error).message }));
+    }).catch((e) => ({ status: 'error' as const, error: errText(e) }));
 
     const q = new URLSearchParams({
       created: target.email,
@@ -267,7 +283,8 @@ export default async function UsersPage({
                 Shown once &mdash; reloading this page will not show it again. It is stored only
                 as a bcrypt hash, it is not in this page&rsquo;s URL, and it reaches no log.
                 Nobody, including an admin, can recover it later. Send it over something
-                other than email.
+                other than email. It works for one sign-in only: they must choose their own
+                password before the console shows them anything else, so you will not know it.
               </p>
               {mail && (
                 <p
@@ -340,6 +357,11 @@ export default async function UsersPage({
                     {u.displayName}
                     {u.id === me.id && <span className="pill pill-muted ml-2">you</span>}
                     {u.disabled && <span className="pill pill-critical ml-2">disabled</span>}
+                    {u.mustChangePassword && !u.disabled && (
+                      <span className="pill pill-muted ml-2" title="Still on an admin-issued password">
+                        password change pending
+                      </span>
+                    )}
                   </div>
                   <div className="mono text-xs text-text-muted">{u.email}</div>
                 </td>
@@ -359,16 +381,23 @@ export default async function UsersPage({
                 </td>
                 <td className="td">
                   <div className="flex flex-wrap gap-1.5">
-                    {!u.lastLoginAt && (
+                    {/* Same rule as the actions: never on your own row (see passwordIssueRefusal). */}
+                    {passwordIssueRefusal('reinvite', u, me) === null && (
                       <form action={resendInvite}>
                         <input type="hidden" name="id" value={u.id} />
                         <button className="btn btn-primary px-2 py-1 text-xs">Resend invite</button>
                       </form>
                     )}
-                    <form action={resetPassword}>
-                      <input type="hidden" name="id" value={u.id} />
-                      <button className="btn px-2 py-1 text-xs">Reset password</button>
-                    </form>
+                    {passwordIssueRefusal('reset', u, me) === 'self' ? (
+                      // Your own password is changed, not reset: a reset would sign you out
+                      // before the new password rendered, and leave you knowing nothing.
+                      <a href={PASSWORD_PATH} className="btn px-2 py-1 text-xs">Change password</a>
+                    ) : (
+                      <form action={resetPassword}>
+                        <input type="hidden" name="id" value={u.id} />
+                        <button className="btn px-2 py-1 text-xs">Reset password</button>
+                      </form>
+                    )}
                     {u.id !== me.id && (
                       <form action={toggleDisabled}>
                         <input type="hidden" name="id" value={u.id} />

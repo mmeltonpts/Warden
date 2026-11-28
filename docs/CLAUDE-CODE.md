@@ -38,17 +38,19 @@ ssh -L 8765:localhost:8765 your-warden-host
 sudo -u warden -H claude        # then follow the printed URL to log in
 ```
 
-**Prefer OpenAI Codex?** The same engine setting accepts it — it's the one other allowed program
-(Settings → Claude → CLI command). Set the command to `codex` / `exec` / `{prompt}` and sign in
-once with `sudo -u warden -H codex login` (or put `OPENAI_API_KEY` in the warden-web service
-environment). Triage and the Assistant then run through Codex instead; everything else — the
-allow-listed binary, the advisory-only posture, the gated sweep flow — is identical.
+**Prefer OpenAI Codex?** It's the one other allowed program. Choose **Settings → Claude → AI
+engine: codex** and sign in once with `sudo -u warden -H codex login` (or put `OPENAI_API_KEY` in
+the warden-web service environment). You do not edit the CLI command: only its first line (the
+program's location, for an install outside `PATH`) is ever used, and the flags are fixed in code.
+Triage and the Assistant then run through Codex instead; everything else — the allow-listed
+binary, the advisory-only posture, the gated sweep flow — is identical.
 
 Everything the in-app assistant does is advisory. A model verdict never gates a sweep — the
 guard rails (no sender-only scopes, responders protected, trash-not-delete, typed confirmation)
-apply to a sweep Claude proposes exactly as to one you type. The only program the AI setting may
-launch is `claude`; the flags are configurable, the binary is not (so a tampered setting can't
-become host code execution).
+apply to a sweep Claude proposes exactly as to one you type. The only programs the AI setting may
+launch are `claude` and `codex`, either bare (found on the service's `PATH`) or at an absolute
+path inside an install directory; the flags are fixed in code and the prompt goes on stdin, so a
+tampered setting can't become host code execution.
 
 ---
 

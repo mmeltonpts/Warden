@@ -21,7 +21,7 @@ import { mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { getSettings } from '../src/lib/settings';
 import { scanGmailLogFile, type GmailLogEvent } from '../src/lib/gmaillog';
-import { LOG_DIR } from '../src/lib/gam';
+import { LOG_DIR, assertGamPath } from '../src/lib/gam';
 import { sendMail, render } from '../src/lib/mailer';
 import { errText } from '../src/lib/errors';
 
@@ -56,6 +56,9 @@ export async function run() {
   await mkdir(LOG_DIR, { recursive: true });
   const file = path.join(LOG_DIR, `quarantine-${now.getTime()}.csv`);
 
+  // gamPath is an ADMIN-editable setting: refuse anything but the installed GAM. This throws
+  // out of run(), because a failed spawn below only logs "GAM exit -1" beside a zero-row window.
+  assertGamPath(s.gamPath);
   const exit = await new Promise<number>((resolve) => {
     const out = createWriteStream(file);
     const c = spawn(s.gamPath, ['report', 'gmail', 'start', start.toISOString(), 'end', now.toISOString()], {

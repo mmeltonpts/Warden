@@ -37,16 +37,22 @@ model WardenUser {
   lastLoginAt  DateTime?
   createdAt    DateTime   @default(now())
 
+  // Every password after the first admin's is generated and shown to the ADMIN who issued it,
+  // so that admin knows it. Until the owner picks their own, every page sends them to /password.
+  mustChangePassword Boolean   @default(false)
+  passwordChangedAt  DateTime? // last self-service change; null = never changed by its owner
+
   jobs     WardenJob[]
   sessions WardenSession[]
 }
 
 model WardenSession {
-  id        String     @id @default(cuid())
-  userId    String
-  user      WardenUser @relation(fields: [userId], references: [id], onDelete: Cascade)
-  expiresAt DateTime
-  createdAt DateTime   @default(now())
+  id         String     @id @default(cuid())
+  userId     String
+  user       WardenUser @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime // absolute cap (7 days from sign-in)
+  createdAt  DateTime   @default(now())
+  lastSeenAt DateTime? // idle timeout; null on rows that predate it, read as createdAt
 
   @@index([userId])
 }
@@ -127,6 +133,10 @@ model WardenFinding {
   subject String?
   dateHdr String?
   labels  String?
+  /// Looks like Warden's own notification (its From address, or an "[INTERNAL] Warden:" subject).
+  /// Kept OUT of the counts a scope shows, but stored: both tests read fields a sender writes, so a
+  /// lure dressed up as a Warden notice must still reach the sweep's mailbox list and the pick list.
+  ownTraffic Boolean @default(false)
 
   @@index([jobId])
   @@index([sender])

@@ -12,6 +12,7 @@ import { falconHealth } from './crowdstrike';
 import { kb4Health } from './knowbe4';
 import { aiHealth } from './ai';
 import { HOST_CMD } from './runtime';
+import { assertGamPath } from './gam';
 
 export interface Check {
   name: string;
@@ -64,6 +65,15 @@ export function extractDwdLink(out: string): string | undefined {
 export async function gamChecks(prisma: PrismaClient, testMailbox: string): Promise<Check[]> {
   const s = await getSettings(prisma);
   const out: Check[] = [];
+
+  // The wizard's Test button spawns gamPath the moment it is saved, so it gets the same guard
+  // as every other GAM spawn — reported as a failed check with the reason, not a crash.
+  try {
+    assertGamPath(s.gamPath);
+  } catch (e) {
+    out.push({ name: 'GAM runs', ok: false, detail: errText(e) });
+    return out;
+  }
 
   const v = await run(s.gamPath, ['version'], 30_000);
   out.push({ name: 'GAM runs', ok: v.code === 0, detail: firstLines(v.out, 2) || 'no output' });

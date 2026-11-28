@@ -15,7 +15,7 @@ import { PrismaClient } from '@prisma/client';
 import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
 import { parseReportBody, isKnownGood, campaignKey, reportQuery, dedupeKey } from '../src/lib/reports';
-import { gamCompleted, isTransientGamError } from '../src/lib/gam';
+import { gamCompleted, isTransientGamError, assertGamPath } from '../src/lib/gam';
 
 const prisma = new PrismaClient();
 
@@ -43,6 +43,8 @@ function gam(
   timeoutMs = 1_800_000
 ): Promise<{ out: string; stderr: string; code: number; timedOut: boolean }> {
   return new Promise((resolve) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 reports.
+    assertGamPath(gamPath);
     let out = '';
     let err = '';
     let timedOut = false;

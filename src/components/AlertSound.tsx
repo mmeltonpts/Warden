@@ -16,6 +16,13 @@ import type { PulseItem } from '@/lib/pulse';
  *
  * Mute is per browser (the speaker button), on purpose: one person silencing their laptop
  * must not silence the console on the wall screen.
+ *
+ * Silence must mean "checked and clear", never "could not check" (CLAUDE.md). Sessions now
+ * idle out after 12 hours, and the pulse poll deliberately does not count as activity, so an
+ * unattended console left as an alarm WILL be signed out. That used to look exactly like a
+ * quiet night: a 401 was treated as "nothing new", the page looked armed, and it would never
+ * sound again. A 401 now stops the polling and the repeat, and leaves a banner that cannot be
+ * dismissed; any other failure to check says so until a poll succeeds.
  */
 const SEEN_KEY = 'warden.sound.seen';
 const MUTE_KEY = 'warden.sound.muted';
@@ -43,6 +50,10 @@ export function AlertSound() {
   const [muted, setMuted] = useState(false);
   const [fresh, setFresh] = useState<PulseItem[]>([]);
   const [blocked, setBlocked] = useState(false);
+  /** The pulse poll got 401: this browser is signed out and the sound is off for good. */
+  const [signedOut, setSignedOut] = useState(false);
+  /** The last poll failed for another reason (5xx, network): not checked, not clear. */
+  const [checkFailed, setCheckFailed] = useState(false);
   const ctxRef = useRef<AudioContext | null>(null);
   const lastPlayed = useRef(0);
 
@@ -89,6 +100,15 @@ export function AlertSound() {
       let next = 30;
       try {
         const r = await fetch('/api/pulse', { cache: 'no-store' });
+        if (r.status === 401) {
+          // Signed out (idle timeout, sign-out elsewhere, disabled account). No more ticks, so
+          // no more repeats; the banner below stays until the page is reloaded after sign-in.
+          stop = true;
+          setFresh([]);
+          setSignedOut(true);
+          return;
+        }
+        setCheckFailed(!r.ok);
         if (r.ok) {
           const p = (await r.json()) as Pulse;
           next = p.pollSeconds || 30;
@@ -114,7 +134,8 @@ export function AlertSound() {
           }
         }
       } catch {
-        /* server unreachable: try again next round */
+        // Server unreachable: try again next round, and say so meanwhile.
+        setCheckFailed(true);
       }
       if (!stop) timer = setTimeout(tick, next * 1000);
     };
@@ -126,10 +147,36 @@ export function AlertSound() {
     };
   }, []);
 
+  if (signedOut) {
+    return (
+      <div
+        role="alert"
+        className="fixed right-4 top-4 z-50 w-96 max-w-[calc(100vw-2rem)] rounded border p-3 text-sm shadow-lg"
+        style={{ background: 'rgb(var(--danger))', color: '#fff' }}
+      >
+        <div className="font-semibold">Signed out — the alert sound is OFF.</div>
+        <p className="mt-1 text-xs opacity-90">
+          This console is no longer checking for critical alerts (sessions end after 12 hours without
+          activity). <a href="/login" className="font-semibold underline">Sign in again</a> to turn it back on.
+        </p>
+      </div>
+    );
+  }
+
   if (!enabled) return null;
 
   return (
     <>
+      {checkFailed && (
+        <div
+          role="status"
+          className="fixed bottom-16 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded border p-2 text-xs shadow"
+          style={{ background: 'rgb(var(--warning) / 0.9)', color: '#000' }}
+        >
+          Could not check for critical alerts on the last try — the sound cannot fire until a check
+          succeeds. Retrying.
+        </div>
+      )}
       {fresh.length > 0 && (
         <div
           role="alert"

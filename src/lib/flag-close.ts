@@ -27,6 +27,10 @@ export function canAutoClose(
   flag: { state: string; notes: string | null; createdAt: Date },
   opts: { hasVerification: boolean; verifyMinutes: number; now: Date }
 ): boolean {
+  // NEW only — an allow-list, never a deny-list. A CONFIRMED_COMPROMISE flag is an incident
+  // record and retention.ts deletes BENIGN flags, so closing one here would destroy the
+  // evidence; INVESTIGATING belongs to whoever picked it up. scripts/scan-flags.ts repeats the
+  // NEW predicate in its conditional write, so a flag confirmed after this check stays confirmed.
   if (flag.state !== 'NEW') return false;
   if (!scanWasClean(flag.notes)) return false;
   if (opts.hasVerification) return false;

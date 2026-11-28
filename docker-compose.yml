@@ -22,6 +22,19 @@ x-warden: &warden
     # It lives here, on the Docker host, because nothing inside the container can change it
     # — never in the console's settings, where a stolen session could flip it.
     WARDEN_ALLOW_DESTRUCTIVE: ${WARDEN_ALLOW_DESTRUCTIVE:-0}
+    # Per-sweep limits, the same class of host-only gate. Unset (empty) means the built-in
+    # defaults: 500 mailboxes and 50 messages per mailbox per sweep, a sweep within 60 minutes
+    # of its scope, and internal senders always protected. Set them in the .env beside this
+    # file, never in Settings — a ceiling a stolen session can raise is not a ceiling.
+    WARDEN_SWEEP_MAX_MAILBOXES: ${WARDEN_SWEEP_MAX_MAILBOXES:-}
+    WARDEN_SWEEP_MAX_PER_MAILBOX: ${WARDEN_SWEEP_MAX_PER_MAILBOX:-}
+    WARDEN_SWEEP_MAX_SCOPE_AGE_MIN: ${WARDEN_SWEEP_MAX_SCOPE_AGE_MIN:-}
+    # 1 lets an ADMIN turn "Never sweep internal senders" off, for a lure sent FROM a
+    # compromised internal account, and change the staff domain once set. Unset keeps both locked.
+    WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS: ${WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS:-}
+    # 1 lets an ADMIN remove a built-in protected subject ([Phish Alert], DO NOT OPEN, Phishing
+    # Alert, Heads Up) from Settings, for a lure whose subject contains one. Unset keeps them.
+    WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS: ${WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS:-}
   volumes:
     - warden-data:/var/lib/warden     # GAM credentials, Claude login, job logs
   depends_on:

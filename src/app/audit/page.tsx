@@ -23,7 +23,13 @@ const CONSEQUENTIAL = [
   'account_check_bulk',
   'settings_update',
   'job_cancelled',
+  // A verdict copied to (or held back from) the twin row, and a job's alarm held off a confirmed
+  // flag: each is a place where "one event, one decision" was deliberately or accidentally untrue.
   'alert_mirror_FAILED',
+  'alert_mirror_HELD',
+  'report_mirror_FAILED',
+  'report_mirror_HELD',
+  'flag_alarm_HELD',
   // Privilege and access changes, and failed sign-ins — the rows an incident reviewer needs
   // first. Granting ADMIN or resetting a password must not hide under "Everything".
   'user_create',
@@ -34,20 +40,41 @@ const CONSEQUENTIAL = [
   'user_enable',
   'login_failed',
   'login_locked',
+  // An operator replacing an admin-issued password, and a wrong current password while doing so.
+  'password_change',
+  'password_change_failed',
   // Every email Warden sends to a person: the staff "was this you?" verification and its
   // outcome, and the handbook notice sent to a student. Here so they show in the default
   // view, not only under "all".
   'signin_verify_sent',
   'signin_verify_denied',
   'signin_verify_hidden',
+  // A waiting verification closed by hand, and the note that closes a NO / hidden alarm.
+  'signin_verify_closed',
+  'signin_verify_handled',
   'student_vpn_notice',
-  // Account response actions — suspend, reset, deprovision, sign-out, un-suspend.
+  // Account response actions — suspend, reset, deprovision, sign-out, un-suspend — and
+  // persistence removals. Each row is written as "ATTEMPTED: …" BEFORE GAM runs and updated with
+  // the outcome; one still reading "outcome not recorded" is an action whose result is unknown.
+  // Refusals (a Workspace admin, an alias) are written to the same action names.
   'user_suspend',
   'user_unsuspend',
   'user_reset',
   'user_deprovision',
-  'user_signout'
+  'user_signout',
+  'remove_filter',
+  'remove_forwardingaddress',
+  'remove_delegate',
+  'remove_forward_off'
 ];
+
+/**
+ * An ADMIN changing a confirmed verdict is written as an ordinary triage row (`risk:BENIGN`,
+ * `alert:…`, `report:…`, `grant:…`, `forward:…`) whose detail carries this marker and the reason
+ * (transitionDetail in src/lib/triage-guards.ts). Matched on the detail so those rows show in the
+ * default view instead of hiding among routine triage clicks.
+ */
+const OVERRIDE_MARKER = 'ADMIN changed a confirmed verdict';
 
 const VIEWS: Array<{ key: string; label: string }> = [
   { key: 'consequential', label: 'Sweeps & changes' },
@@ -66,7 +93,9 @@ export default async function AuditPage({
   const where = {
     // Quarantine reviews name recipients and subjects of mail that was never delivered.
     ...(user.role === 'ADMIN' ? {} : { NOT: { action: { startsWith: 'quarantine' } } }),
-    ...(view === 'all' ? {} : { action: { in: CONSEQUENTIAL } }),
+    ...(view === 'all'
+      ? {}
+      : { OR: [{ action: { in: CONSEQUENTIAL } }, { detail: { contains: OVERRIDE_MARKER } }] }),
     ...(operator ? { operator } : {})
   };
 

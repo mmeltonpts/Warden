@@ -4,7 +4,8 @@ import {
   parseForwardingAddresses,
   parseDelegates,
   parseActiveForward,
-  itemReasons
+  itemReasons,
+  reappearance
 } from './forwarding-watch';
 
 const DOMAINS = ['example.edu', 'student.example.edu'];
@@ -90,5 +91,24 @@ describe('itemReasons', () => {
   it('notes an internal target as ordinary', () => {
     const r = itemReasons({ mailbox: 'x@example.edu', kind: 'delegate', target: 'a@example.edu', external: false });
     expect(r.join(' ')).toMatch(/ordinary for a shared role/);
+  });
+});
+
+/**
+ * Review finding: a forward that came back after being removed was written back to NEW
+ * unconditionally — whoever holds the mailbox could remove and re-add it across two scans and
+ * drop a CONFIRMED_COMPROMISE BEC record to NEW, where any RESPONDER can mark it BENIGN.
+ */
+describe('reappearance — a scheduled scan never moves a confirmed verdict', () => {
+  it('re-raises a returning external item as NEW', () => {
+    expect(reappearance({ active: false, state: 'BENIGN' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW' });
+    expect(reappearance({ active: false, state: 'INVESTIGATING' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW' });
+  });
+  it('keeps a confirmed verdict, but still surfaces the return', () => {
+    expect(reappearance({ active: false, state: 'CONFIRMED_COMPROMISE' }, true)).toEqual({ reappeared: true, held: true, state: null });
+  });
+  it('leaves a still-present or internal item alone', () => {
+    expect(reappearance({ active: true, state: 'NEW' }, true)).toEqual({ reappeared: false, held: false, state: null });
+    expect(reappearance({ active: false, state: 'BENIGN' }, false)).toEqual({ reappeared: false, held: false, state: null });
   });
 });

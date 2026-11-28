@@ -26,6 +26,11 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, type WriteStream } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  DEFAULT_PROTECTED_SUBJECTS, sweepQueryReason, parseGmailQuery, clampMaxToTrash, sweepCaps,
+  protectedSubjectsWithDefaults, type SweepLimits
+} from './sweep-gate';
+import { assertSafeExecutable, executableReason, GAM_EXECUTABLE } from './exec-path';
 
 // Fixed by the installer's layout. The env override exists only for running tests and
 // development off-host; it does not belong in a deployed .env.
@@ -50,27 +55,23 @@ export class DestructiveDisabledError extends Error {
 
 /**
  * gamPath is a setting, so a malicious or stolen ADMIN could repoint it at a program they
- * control and get code execution as the warden user, which holds domain-wide delegation. This
- * rejects a path that is relative, contains whitespace, or sits under a temporary or
- * user-writable location, before GAM is ever spawned. It does NOT require a specific owner:
+ * control and get code execution as the warden user, which holds domain-wide delegation.
+ *
+ * The rule is the ALLOW-LIST in exec-path.ts (GAM_EXECUTABLE): a canonical absolute path, a
+ * program named gam, inside an install directory (/opt, /usr/bin, /usr/local/bin,
+ * /usr/local/lib). This used to be a prefix DENYLIST of temporary and user-writable locations,
+ * which passed /bin/bash, /opt/../tmp/x and //tmp/x (S8). It does NOT require a specific owner:
  * the installer gives /opt/gam7 to the warden user so GAM can rewrite its own config, so an
- * ownership rule would reject the legitimate binary. Pair it with keeping the binary out of
- * writable locations, which the installer already does.
+ * ownership rule would reject the legitimate binary.
+ *
+ * gamPathReason is the same check as a message, for a form or a diagnostic that wants to say
+ * why without spawning; assertGamPath throws it, and every GAM spawn calls assertGamPath first.
  */
-const GAM_FORBIDDEN_PREFIXES = ['/tmp/', '/var/tmp/', '/dev/shm/', '/var/lib/warden/', '/home/'];
 export function gamPathReason(gamPath: string): string | null {
-  const p = String(gamPath ?? '').trim();
-  if (!p) return 'GAM path is not set — finish GAM setup, then set it in Settings.';
-  if (!p.startsWith('/')) return 'GAM path must be an absolute path.';
-  if (/\s/.test(p)) return 'GAM path must not contain whitespace.';
-  if (GAM_FORBIDDEN_PREFIXES.some((f) => p.startsWith(f))) {
-    return `GAM path must not be under a temporary or user-writable location (${p}).`;
-  }
-  return null;
+  return executableReason(gamPath, GAM_EXECUTABLE);
 }
 export function assertGamPath(gamPath: string): void {
-  const r = gamPathReason(gamPath);
-  if (r) throw new Error(`Refusing to run GAM: ${r}`);
+  assertSafeExecutable(gamPath, GAM_EXECUTABLE);
 }
 
 export interface GamSettings {
@@ -84,70 +85,123 @@ export interface GamSettings {
   protectInternalSenders: boolean;
 }
 
-/** Subjects that must never be swept: responder and warning traffic. */
-export const DEFAULT_PROTECTED_SUBJECTS = [
-  '[Phish Alert]',
-  'DO NOT OPEN',
-  'Phishing Alert',
-  'Heads Up'
-];
+/**
+ * Subjects that must never be swept: responder and warning traffic. Defined in sweep-gate.ts,
+ * which the scope page's client-side warning imports and so cannot depend on this module.
+ */
+export { DEFAULT_PROTECTED_SUBJECTS };
 
 /**
  * Refuse a destructive query that is not narrowly scoped.
  *
  * A sweep must constrain on more than a sender. `from:` alone is how a partner
  * district's real casework gets deleted alongside the phish.
+ *
+ * The rules live in `sweepQueryReason` (sweep-gate.ts), which reads the query as Gmail does —
+ * quoted phrases, operators, `-`/NOT negation, OR/`|`/`{ }` and parentheses. S3: this used to
+ * be substring tests ("contains a quote or `subject:`"), which passed `-"zzqx"`, `""`, a bare
+ * `subject:` and `subject:x OR newer_than:7d` as narrowed: near-match-all queries that a stolen
+ * RESPONDER session could sweep a whole domain with. A narrowing term must now be REQUIRED (not
+ * negated), non-empty, and the query must contain no OR at all.
+ *
+ * A Message-ID (`rfc822msgid:`) identifies ONE message and is the narrowest query Gmail has,
+ * so it always counts as narrowing. It was once missing from the list, so a single BEC message
+ * in a single mailbox fell through to "too broad" and could not be removed. (Protected subjects
+ * are still checked, and the protective suffix is still appended, so a Message-ID sweep still
+ * spares responder copies.) The built-in protected subjects are checked whatever Settings says.
  */
 export function assertSweepSafe(query: string, settings: GamSettings): void {
-  const q = query.toLowerCase();
-  const hasSender = q.includes('from:');
-
-  /**
-   * A Message-ID identifies ONE message — every copy of it is the same send. It is the
-   * narrowest query Gmail has, so it is always safe to sweep on.
-   *
-   * It was missing from the narrowing list, so `rfc822msgid:<id> in:anywhere` — a single
-   * BEC message in a single mailbox — fell through to "too broad" and could not be
-   * removed. A guard that blocks the most precise query while allowing a quoted phrase is
-   * backwards. (Protected subjects are still checked below, and the protective suffix is
-   * still appended, so a Message-ID sweep still spares responder copies.)
-   */
-  const hasMessageId = /\brfc822msgid:\s*\S+/.test(q);
-
-  const hasNarrowing =
-    hasMessageId ||
-    q.includes('subject:') ||
-    query.includes('"') ||
-    /downloaddoc|\.com\.br|lovable\.app/.test(q);
-
-  if (hasSender && !hasNarrowing) {
+  const why = sweepQueryReason(query, settings.protectedSubjects);
+  if (why) throw new UnsafeQueryError(`Sweep refused: ${why}`);
+  // Belt and braces for what Settings feeds the suffix (S3 review): the responder exclusions must
+  // read as exclusions and nothing else. A staff domain saved as `example.org OR` turned the
+  // suffix into an OR that excluded internal mail only when it also carried a protected subject.
+  const suffix = parseGmailQuery(protectiveSuffix(settings));
+  if (suffix.problem || suffix.terms.some((t) => !t.negated)) {
     throw new UnsafeQueryError(
-      'Sweep refused: this query scopes on sender only. Add a subject, a quoted lure ' +
-        'phrase, or a payload host. On 2026-09-22 a sender-only sweep of ' +
-        'a compromised partner-district account would have destroyed 51 active IEP messages.'
+      'Sweep refused: the responder exclusions built from Settings do not read as plain exclusions ' +
+        `(${suffix.problem ?? 'a term in them is not negated'}). Check the staff domain and the protected subjects.`
     );
-  }
-  if (!hasSender && !hasNarrowing) {
-    throw new UnsafeQueryError(
-      'Sweep refused: query is too broad to be destructive with. Narrow it with a ' +
-        'Message-ID (rfc822msgid:…), a subject:, or a quoted lure phrase.'
-    );
-  }
-  for (const subject of settings.protectedSubjects) {
-    if (q.includes(subject.toLowerCase())) {
-      throw new UnsafeQueryError(
-        `Sweep refused: query targets the protected subject "${subject}". That is ` +
-          'responder traffic — the record of who reported the attack.'
-      );
-    }
   }
 }
 
-/** Clauses appended to every sweep so responders are never caught in it. */
+/** One argv element must stay well under Linux's 128 KiB per-argument limit (MAX_ARG_STRLEN). */
+const MAX_USERS_ARG = 100_000;
+
+/**
+ * The GAM entity for a query sweep: `users a@x,b@x,…`, the mailboxes its scope measured, never
+ * `domains_ns <domain>`.
+ *
+ * S3 follow-up: the 500-mailbox ceiling was checked against the scope's findings, but the sweep
+ * re-ran the query across the whole domain. A scope that found 3 mailboxes at 00:05 could then
+ * sweep every mailbox with matching mail at 17:00 — the ceiling measured one thing and GAM did
+ * another. Given the list, GAM cannot act in a mailbox the scope did not find. The list is
+ * re-checked against the ceiling here, at the call that builds the command, so a caller that
+ * skipped the scope check still cannot pass a domain's worth of mailboxes.
+ */
+export function sweepTargetArgs(mailboxes: readonly string[], caps: Pick<SweepLimits, 'maxMailboxes'> = sweepCaps()): string[] {
+  const list = [...new Set(mailboxes.map((m) => String(m ?? '').trim().toLowerCase()).filter(Boolean))];
+  if (!list.length) {
+    throw new UnsafeQueryError('Sweep refused: the scope found no mailbox the sweep may act in, so there is nothing to point GAM at.');
+  }
+  if (list.length > caps.maxMailboxes) {
+    throw new UnsafeQueryError(`Sweep refused: ${list.length} mailboxes is over the ${caps.maxMailboxes} one sweep may act in.`);
+  }
+  // A comma or space would split one entry into two users; anything not shaped like an address
+  // is not a mailbox the scope reported.
+  const bad = list.find((m) => !/^[^\s,@"]+@[^\s,@"]+$/.test(m));
+  if (bad) throw new UnsafeQueryError(`Sweep refused: "${bad.slice(0, 80)}" is not a mailbox address GAM can be pointed at.`);
+  const arg = list.join(',');
+  if (arg.length > MAX_USERS_ARG) {
+    throw new UnsafeQueryError(`Sweep refused: ${list.length} mailboxes do not fit in one GAM command. Split the scope by date window.`);
+  }
+  return ['users', arg];
+}
+
+/**
+ * The full argv for a query sweep in named mailboxes: the measured target list, `trash` (never
+ * `delete`), the query plus the protective suffix, and `max_to_trash` clamped here as well, so a
+ * GamSettings built by hand cannot hand GAM 0 ("no limit") or more than the host ceiling.
+ */
+export function sweepArgs(settings: GamSettings, mailboxes: readonly string[], query: string): string[] {
+  const caps = sweepCaps();
+  return [
+    ...sweepTargetArgs(mailboxes, caps),
+    'trash', // never `delete`
+    'messages',
+    'query',
+    `${query} ${protectiveSuffix(settings)}`.trim(),
+    'doit',
+    'max_to_trash', // omitting this silently under-deletes
+    String(clampMaxToTrash(settings.maxToTrashPerMailbox, caps))
+  ];
+}
+
+/**
+ * Destructive. Trash messages matching a narrowly-scoped query in the mailboxes its scope found.
+ * The worker's query sweep calls this; there is no domain-wide sweep. Gates, in order:
+ * the host's destructive switch, then the query rules, then the target list — all before GAM.
+ */
+export function runSweepInMailboxes(
+  settings: GamSettings,
+  mailboxes: readonly string[],
+  query: string,
+  jobId: string
+): Promise<RunResult> {
+  if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') throw new DestructiveDisabledError();
+  assertSweepSafe(query, settings);
+  return run(settings, sweepArgs(settings, mailboxes, query), jobId, 'out');
+}
+
+/**
+ * Clauses appended to every sweep so responders are never caught in it. The subjects go through
+ * protectedSubjectsWithDefaults here as well as in getSettings, so a hand-built GamSettings gets
+ * the same built-ins and the same cleaning (no quote or invisible character inside a phrase).
+ */
 export function protectiveSuffix(settings: GamSettings): string {
   const parts: string[] = [];
   if (settings.protectInternalSenders) parts.push(`-from:${settings.domains.staff}`);
-  for (const s of settings.protectedSubjects) parts.push(`-subject:"${s}"`);
+  for (const s of protectedSubjectsWithDefaults(settings.protectedSubjects)) parts.push(`-subject:"${s}"`);
   return parts.join(' ');
 }
 
@@ -324,32 +378,10 @@ export function runScope(
   return run(settings, scopeArgs(settings, domainKey, query), jobId, 'csv');
 }
 
-/**
- * Destructive. Trash (never delete) messages matching a narrowly-scoped query.
- * Caller MUST have shown a preview and captured confirmation first.
- */
-export function runSweep(
-  settings: GamSettings,
-  domainKey: string,
-  query: string,
-  jobId: string
-): Promise<RunResult> {
-  if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') throw new DestructiveDisabledError();
-  assertSweepSafe(query, settings);
-
-  const full = `${query} ${protectiveSuffix(settings)}`.trim();
-  const args = [
-    ...entity(settings, domainKey),
-    'trash', // never `delete`
-    'messages',
-    'query',
-    full,
-    'doit',
-    'max_to_trash', // omitting this silently under-deletes
-    String(settings.maxToTrashPerMailbox)
-  ];
-  return run(settings, args, jobId, 'out');
-}
+// There is deliberately no domain-wide sweep (`domains_ns <domain>`). The old runSweep re-ran the
+// query across every mailbox in the domain while the per-sweep ceiling was measured on its scope,
+// so a scope that found three mailboxes could sweep 1,360 (S3 follow-up). The only query sweep is
+// runSweepInMailboxes above, pointed at the scope's own mailboxes. Do not add one back.
 
 /**
  * Post-sweep confirmation. `-in:trash` — anything returned here survived the sweep.
@@ -539,7 +571,8 @@ export async function labelSwept(
     await gam(['users', who, 'update', 'labelsettings', label, 'backgroundcolor', '#cc3a21', 'textcolor', '#ffffff']);
     const r = await gam([
       'users', who, 'modify', 'messages', 'query', q,
-      'addlabel', label, 'doit', 'max_to_modify', String(settings.maxToTrashPerMailbox)
+      // Clamped here too: GAM reads 0 as "no limit", and a hand-built GamSettings skips getSettings.
+      'addlabel', label, 'doit', 'max_to_modify', String(clampMaxToTrash(settings.maxToTrashPerMailbox))
     ]);
     if (r.code !== 0 && r.code !== 60) failed++;
     for (const m of r.out.matchAll(/Messages:\s*(\d+),\s*Modified/gi)) labelled += Number(m[1]);
@@ -588,7 +621,7 @@ export interface TrashItem { mailbox: string; id: string; }
 
 /**
  * Group hand-picked (mailbox, id) pairs by mailbox and, for each, apply the warning label
- * then trash the named messages. Gated by WARDEN_ALLOW_DESTRUCTIVE exactly like `runSweep`.
+ * then trash the named messages. Gated by WARDEN_ALLOW_DESTRUCTIVE exactly like `runSweepInMailboxes`.
  * GAM's exit code is the success signal (0 = done, 60 = nothing matched / already gone —
  * both benign), consistent with how the rest of this module treats GAM: a mailbox whose
  * trash command did not exit cleanly is reported as a failure, never silently counted as done.

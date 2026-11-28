@@ -3,7 +3,10 @@ import { headers } from 'next/headers';
 import { currentUser, createSession, hashPassword } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings, getSettingsForDisplay, saveSettings, destructiveAllowed } from '@/lib/settings';
-import { SECTIONS, BLURB, OPTIONAL_SECTIONS, patchFromForm, applyImageFields, missingRequired } from '@/lib/settings-form';
+import {
+  SECTIONS, BLURB, OPTIONAL_SECTIONS, patchFromForm, applyImageFields, missingRequired, programSettingsProblem,
+  domainSettingsProblem
+} from '@/lib/settings-form';
 import { SettingsFields } from '@/components/SettingsFields';
 import { PendingButton } from '@/components/PendingButton';
 import {
@@ -13,6 +16,7 @@ import { gamChecks, mailCheck, falconChecks, kb4Checks, claudeChecks, type Check
 import { CheckCircle2, Circle, MinusCircle } from 'lucide-react';
 import { HOST_CMD, IN_DOCKER } from '@/lib/runtime';
 import { TestSoundButton } from '@/components/AlertSound';
+import { staffDomainChangeReason } from '@/lib/sweep-gate';
 
 export const dynamic = 'force-dynamic';
 
@@ -211,6 +215,13 @@ async function saveSection(formData: FormData, then: 'next' | 'test') {
   const section = String(formData.get('__section') ?? '');
   if (!SECTIONS.includes(section)) redirect(href('Welcome'));
   const patch = patchFromForm(section, formData);
+  // A GAM path or AI program the spawn guard would refuse is not saved (see programSettingsProblem).
+  if (programSettingsProblem(patch)) redirect(href(section, '&error=program'));
+  const stored = (await getSettings(prisma)).domains;
+  if (domainSettingsProblem(patch, stored)) redirect(href(section, '&error=domain'));
+  // Internal-sender protection keys on the staff domain, so once set it moves only when the host
+  // allows (staffDomainChangeReason). saveSettings refuses it too; this says why first.
+  if (staffDomainChangeReason(patch, stored.staff)) redirect(href(section, '&error=domainlock'));
   // Optional image fields (e.g. the logo). An invalid upload must not block setup, which is
   // about getting required settings in place — the logo can be set later from Settings.
   try { await applyImageFields(section, formData, patch); } catch { /* ignore during setup */ }
@@ -245,7 +256,14 @@ export default async function SetupPage({
       if (await hasAnyUser(prisma)) redirect('/login');
       if (!(await consumeSetupToken(prisma, token))) redirect('/setup?error=token');
       const u = await prisma.wardenUser.create({
-        data: { email, displayName: name || email.split('@')[0], passwordHash: await hashPassword(pw), role: 'ADMIN' }
+        // This IS a sign-in (createSession below) and the owner chose this password themselves, so
+        // both stamps are set. Left null, the Users page read the row as "never signed in"
+        // (cosmetic now: passwordIssueRefusal keeps "Resend invite" off your own row), and the
+        // password as one its owner never chose.
+        data: {
+          email, displayName: name || email.split('@')[0], passwordHash: await hashPassword(pw), role: 'ADMIN',
+          lastLoginAt: new Date(), passwordChangedAt: new Date()
+        }
       });
       await prisma.wardenAudit.create({ data: { operator: email, action: 'user_create', target: email, detail: 'first ADMIN, claimed at /setup' } });
       await createSession(u.id);
@@ -424,6 +442,26 @@ export default async function SetupPage({
             {error === 'required' && (
               <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
                 Fill in the required fields before continuing.
+              </div>
+            )}
+            {error === 'domain' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. A domain must be a plain domain name such as example.org &mdash; letters,
+                digits, hyphens and dots only, no spaces. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'domainlock' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. The staff domain is already set and is locked: &ldquo;Never sweep internal
+                senders&rdquo; keys on it. To change it, set WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1 on the
+                host, restart, change it, then remove that setting. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'program' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. The GAM path (or AI program) is not one Warden will run: it must be an
+                absolute path to a program named gam inside /opt, /usr/bin, /usr/local/bin or
+                /usr/local/lib, e.g. /opt/gam7/gam. Nothing on this step was changed.
               </div>
             )}
 

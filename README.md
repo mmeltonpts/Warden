@@ -171,14 +171,16 @@ survive upgrades and never leave that volume.
 The setup wizard is the same. Two things differ from a VM install:
 - **Enabling sweeps:** set `WARDEN_ALLOW_DESTRUCTIVE=1` in the `.env` next to
   `docker-compose.yml`, then run `docker compose up -d`. That file is on the Docker host,
-  where nothing inside the container can write to it.
+  where nothing inside the container can write to it. The [sweep limits](#sweep-limits) go in
+  the same file.
 - **Upgrading:** run `docker compose pull && docker compose up -d`. To stay on one release,
   set `WARDEN_TAG` in `.env` (for example `0.1.0`).
 
 Caddy enforces the allow list using the client's real IP, which Docker preserves on a
 normal Linux host. If every request in `docker compose logs caddy` comes from one internal
 Docker address, your Docker setup is translating addresses, and the allow list cannot tell
-clients apart. In that case, rely on the host firewall instead.
+clients apart. In that case, rely on the host firewall instead. The login throttle keys on the
+same address, so only Caddy may reach the console's port 3006 — do not publish it.
 
 ### Or: create the VM for you on Proxmox VE
 
@@ -254,12 +256,44 @@ sudo systemctl daemon-reload && sudo systemctl restart warden-web
 This is deliberately not a button in the console. A setting in the console could be flipped
 by anyone who stole a session. This switch needs root on the host.
 
+#### Sweep limits
+
+Every query sweep is held to host limits, set the same way and for the same reason. Leave them
+unset to get the defaults:
+
+| Variable | Default | What it limits |
+|---|---|---|
+| `WARDEN_SWEEP_MAX_MAILBOXES` | `500` | Mailboxes one sweep may act in. A wider scope is refused, not truncated: narrow it or split it by date. |
+| `WARDEN_SWEEP_MAX_PER_MAILBOX` | `50` | Messages trashed per mailbox. Settings → "Max messages to trash per mailbox" can be set up to this. |
+| `WARDEN_SWEEP_MAX_SCOPE_AGE_MIN` | `60` | Minutes after its scope finishes that a sweep may be confirmed (it may then wait up to 30 more minutes in the queue). Older: re-run the scope. |
+| `WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS` | unset | `1` lets an ADMIN turn off "Never sweep internal senders", to remove a lure sent from a compromised staff or student account, and change the staff domain once it is set (the protection keys on it). Unset, internal senders are never swept and the staff domain is locked. |
+| `WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS` | unset | `1` lets an ADMIN remove a built-in protected subject (`[Phish Alert]`, `DO NOT OPEN`, `Phishing Alert`, `Heads Up`) from Settings, to sweep a lure whose subject contains one. Unset, Settings can only add subjects. |
+
+A sweep acts only in the mailboxes its scope found (all of them except mailboxes whose only
+matches are from internal senders). A copy that arrives elsewhere afterwards is reported by the
+automatic verify; scope again to pick it up. On a VM, add the line to the drop-in
+above (`Environment=WARDEN_SWEEP_MAX_MAILBOXES=800`) and restart; new installs include them,
+commented out. On Docker, put them in the `.env` and run `docker compose up -d`.
+
 ### Add your team
 
 Under **Users**:
-- **ANALYST** is read-only.
-- **RESPONDER** can run sweeps.
-- **ADMIN** can change settings and is the only role that sees the quarantine.
+- **ANALYST** scopes, runs account checks, triages one item at a time and views. It cannot sweep,
+  act on an account, or change a confirmed verdict.
+- **RESPONDER** can also run sweeps, triage in bulk, and sign out, revoke, suspend or remove
+  persistence on a district account.
+- **ADMIN** can do everything: settings, users, the quarantine, password reset and un-suspend,
+  and changing a confirmed verdict (with a reason, kept in the audit log).
+
+Warden never acts on a Google Workspace super admin, and a delegated admin can only be contained
+(sign-out, revoke, suspend, persistence removal) by a Warden ADMIN. Handle those accounts in the
+Google Admin console.
+
+A password you set for someone (create, reset, resend invite) works for one sign-in: Warden then
+asks them to choose their own at **Change password**, and nothing else opens until they do.
+Anyone can change their own password there at any time. Sessions end after 12 hours without
+activity, or after 7 days. A console left open as an alarm is signed out too; its alert-sound
+banner then says the sound is off.
 
 ---
 
@@ -285,6 +319,11 @@ Versions below 1.0 are marked pre-release.
   data and settings are kept. Migrations are forward-only, so **snapshot first** outside an
   incident: `sudo -u postgres pg_dump warden > warden-preupgrade.sql` (and a VM snapshot if you
   have one). To roll back, restore that dump and `git checkout` the previous tag.
+- **Upgrading to 0.1.24:** existing accounts are not asked to change their password. To make
+  everyone who still has an admin-issued password choose their own at next sign-in:
+  `sudo -u postgres psql warden -c 'UPDATE "WardenUser" SET "mustChangePassword" = true WHERE "passwordChangedAt" IS NULL;'`
+  (it catches the first admin once too, which is harmless). Sessions idle for more than 12 hours
+  are signed out once by the upgrade.
 - **Change the port, networks or certificate:** re-run the installer; it offers your current
   answers as defaults. For TLS alone:
   - `sudo ./deploy/setup-tls.sh selfsigned [name]`
@@ -341,8 +380,14 @@ you would a domain admin password.
 - **Sweep guard rails:**
   - Mail is trashed, never deleted, so it can be recovered and kept as evidence.
   - Every sweep is followed by an automatic verify.
-  - Sweeps refuse sender-only queries, queries that returned zero results, and anything
-    matching your own warnings.
+  - Sweeps refuse sender-only queries, queries that returned zero results, ambiguous
+    queries, and anything matching your own warnings.
+  - Each sweep is held to [host limits](#sweep-limits): mailboxes, messages per mailbox, and
+    how old its scope may be.
+- **Account actions:** bound to an account check of a district account, typed confirmation,
+  audited before GAM runs, and never against a Workspace super admin.
+- **Sign-in:** rate-limited per client address; passwords an admin sets must be changed at the
+  next sign-in; 12-hour idle timeout.
 - **GAM:** the service-account key is created on the host and readable only by the `warden`
   user.
 - **Claude** (optional): the CLI runs as the `warden` user under a root-owned rules file

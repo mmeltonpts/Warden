@@ -9,6 +9,8 @@ import { freshnessFor } from '@/lib/freshness';
 import { IngestStatus, EmptyQueue } from '@/components/IngestStatus';
 import Link from 'next/link';
 import { Inbox } from 'lucide-react';
+import { WardenAlertState, WardenReportState } from '@prisma/client';
+import { parseState, spareConfirmed, triageErrorText } from '@/lib/triage-guards';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,11 +28,12 @@ const PAGE_LIMIT = 1000;
 export default async function ReportsPage({
   searchParams
 }: {
-  searchParams: Promise<{ state?: string; sort?: string }>;
+  searchParams: Promise<{ state?: string; sort?: string; error?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  const { state = 'NEW', sort = 'recent' } = await searchParams;
+  const { state = 'NEW', sort = 'recent', error } = await searchParams;
+  const errorMsg = triageErrorText(error);
   const where = state === 'ALL' ? {} : { state: state as never };
 
   const cfg = await getSettings(prisma);
@@ -99,37 +102,64 @@ export default async function ReportsPage({
     return b.last.getTime() - a.last.getTime();
   });
 
+  /**
+   * A whole campaign at once. Bulk triage is RESPONDER+, like the risk and alerts bulk paths, and
+   * it never reaches a confirmed row: the id list comes from the form, so it can name any report,
+   * and this used to move a CONFIRMED_PHISH report — and, through the mirror, its confirmed
+   * alert — with one click from any role (S7 review). A confirmed verdict changes one row at a
+   * time, on its own page, by an ADMIN with a reason.
+   */
   async function setState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const key = String(formData.get('key'));
-    const next = String(formData.get('state'));
-    const ids = String(formData.get('ids')).split(',').filter(Boolean);
-    await prisma.wardenReport.updateMany({
-      where: { id: { in: ids } },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+    const back = (code: string) => `/reports?${new URLSearchParams({ state, sort, error: code }).toString()}`;
+    if (u.role === 'ANALYST') redirect(back('role'));
+    const key = String(formData.get('key') ?? '').slice(0, 300);
+    const next = parseState(formData.get('state'), Object.values(WardenReportState));
+    if (!next) redirect(back('invalid'));
+    const ids = String(formData.get('ids') ?? '').split(',').filter(Boolean).slice(0, 5000);
+    const written = await prisma.wardenReport.updateMany({
+      where: { id: { in: ids }, ...spareConfirmed(Object.values(WardenReportState), null) },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
 
     // A report and its Alert Center twin are one event. Without this the alert queue keeps
     // asking about something that has already been decided, which is how 107 alerts sat
-    // NEW while their reports were triaged.
-    const touched = await prisma.wardenReport.findMany({
-      where: { id: { in: ids }, alertId: { not: null } },
-      select: { alertId: true }
-    });
-    if (touched.length) {
-      await prisma.wardenAlert.updateMany({
-        where: { alertId: { in: touched.map((t) => t.alertId!) } },
-        data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
-      });
-    }
+    // NEW while their reports were triaged. Only reports now in `next` are mirrored (a held
+    // confirmed report is not), and a confirmed alert is never moved from a bulk list either.
+    const alertNext = parseState(next, Object.values(WardenAlertState));
+    const touched = alertNext
+      ? await prisma.wardenReport.findMany({
+          where: { id: { in: ids }, alertId: { not: null }, state: next },
+          select: { alertId: true }
+        })
+      : [];
+    const mirrored = touched.length && alertNext
+      ? await prisma.wardenAlert.updateMany({
+          where: {
+            alertId: { in: touched.map((t) => t.alertId!) },
+            ...spareConfirmed(Object.values(WardenAlertState), null)
+          },
+          data: { state: alertNext, reviewedBy: u.email, reviewedAt: new Date() }
+        })
+      : { count: 0 };
 
+    const held = ids.length - written.count;
+    const alertsHeld = touched.length - mirrored.count;
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: `report:${next}`, target: key, resultCount: ids.length }
+      data: {
+        operator: u.email, action: `report:${next}`, target: key, resultCount: written.count,
+        detail:
+          `bulk: ${written.count} of ${ids.length} reports set to ${next}` +
+          `${held ? `; ${held} left as they were (confirmed, or gone)` : ''}` +
+          `; ${mirrored.count} linked alerts followed${alertsHeld ? `, ${alertsHeld} confirmed alerts kept their verdict` : ''}`
+      }
     });
     revalidatePath('/reports');
     revalidatePath('/alerts');
+    // Clear a stale refusal banner once a change has gone through.
+    if (error) redirect(`/reports?${new URLSearchParams({ state, sort }).toString()}`);
   }
 
   const day = (d: Date) => fmtDate(d);
@@ -142,6 +172,12 @@ export default async function ReportsPage({
           What staff flagged with the Phish Alert Button, grouped by campaign.
         </p>
       </header>
+
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-4">
         <div className="flex flex-wrap gap-1.5 text-xs">
@@ -212,6 +248,8 @@ export default async function ReportsPage({
                       {days === 0 ? day(last) : `${day(first)} → ${day(last)} (${days}d)`}
                     </div>
                   </div>
+                  {/* Bulk triage is RESPONDER+; an ANALYST opens a report and triages it there. */}
+                  {user.role !== 'ANALYST' && (
                   <div className="flex flex-wrap gap-1">
                     {(['CONFIRMED_PHISH', 'SPAM', 'BENIGN', 'KNOWN_GOOD'] as const).map((st) => (
                       <form key={st} action={setState}>
@@ -226,6 +264,7 @@ export default async function ReportsPage({
                       </form>
                     ))}
                   </div>
+                  )}
                 </div>
 
                 {senders.length > 0 && (

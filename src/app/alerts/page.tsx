@@ -2,9 +2,11 @@ import { redirect } from 'next/navigation';
 import { fmtTs } from '@/lib/time';
 import { revalidatePath } from 'next/cache';
 import Link from 'next/link';
+import { WardenAlertState } from '@prisma/client';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
+import { canTransition, isConfirmed, parseState, readNote, transitionDetail, triageErrorText } from '@/lib/triage-guards';
 import { freshnessFor } from '@/lib/freshness';
 import { IngestStatus, EmptyQueue } from '@/components/IngestStatus';
 import { Siren } from 'lucide-react';
@@ -38,11 +40,12 @@ const SEVERITY_PILL: Record<string, string> = {
 export default async function AlertsPage({
   searchParams
 }: {
-  searchParams: Promise<{ state?: string; type?: string; who?: string }>;
+  searchParams: Promise<{ state?: string; type?: string; who?: string; error?: string }>;
 }) {
   const user = await currentUser();
   if (!user) redirect('/login');
-  const { state = 'NEW', type, who = 'all' } = await searchParams;
+  const { state = 'NEW', type, who = 'all', error } = await searchParams;
+  const errorMsg = triageErrorText(error);
 
   const cfg = await getSettings(prisma);
   const fresh = await freshnessFor(prisma, 'alerts', cfg.schedule.alertsMinutes);
@@ -173,20 +176,42 @@ export default async function AlertsPage({
     revalidatePath('/alerts');
   }
 
+  /**
+   * One alert, one verdict. Same policy as the risk queue (canTransition in
+   * src/lib/triage-guards.ts): the bulk dismiss above can never reach a CONFIRMED_* alert, and
+   * neither can a single click from a non-ADMIN; an ADMIN needs a reason, kept in the audit row.
+   * The write is conditional on the state this page rendered, so a stale page cannot overwrite
+   * a verdict the operator never saw.
+   */
   async function setState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const id = String(formData.get('id'));
-    const next = String(formData.get('state'));
-    const a = await prisma.wardenAlert.update({
-      where: { alertId: id },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+    const view = { state, who, ...(type ? { type } : {}) };
+    const back = (code: string) => `/alerts?${new URLSearchParams({ ...view, error: code }).toString()}`;
+    const id = String(formData.get('id') ?? '');
+    const states = Object.values(WardenAlertState);
+    const from = parseState(formData.get('from'), states);
+    const next = parseState(formData.get('state'), states);
+    if (!from || !next) redirect(back('invalid'));
+    const note = readNote(formData.get('note'));
+    const d = canTransition(u.role, from, next, note);
+    if (!d.ok) {
+      if (d.reason === 'unchanged') return;
+      redirect(back(d.reason));
+    }
+    const res = await prisma.wardenAlert.updateMany({
+      where: { alertId: id, state: from },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
+    if (res.count === 0) redirect(back('changed'));
+    const a = await prisma.wardenAlert.findUnique({ where: { alertId: id }, select: { type: true } });
     await prisma.wardenAudit.create({
-      data: { operator: u.email, action: `alert:${next}`, target: a.type, resultCount: 1 }
+      data: { operator: u.email, action: `alert:${next}`, target: a?.type ?? id, resultCount: 1, detail: `alert ${id}: ${transitionDetail(from, next, d, note)}` }
     });
     revalidatePath('/alerts');
+    // Clear a stale refusal banner once a change has gone through.
+    if (error) redirect(`/alerts?${new URLSearchParams(view).toString()}`);
   }
 
   return (
@@ -199,6 +224,12 @@ export default async function AlertsPage({
           the entire record, which is why these never reached the report mailbox.
         </p>
       </header>
+
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-4">
         <div className="flex flex-wrap gap-1.5 text-xs">
@@ -410,10 +441,40 @@ export default async function AlertsPage({
                         >
                           in reports: {rep.state.replace(/_/g, ' ').toLowerCase()} &rarr;
                         </Link>
+                      ) : isConfirmed(a.state) ? (
+                        // A confirmed verdict is an incident record: ADMIN only, with a reason.
+                        user.role === 'ADMIN' ? (
+                          <details className="text-xs sm:text-right">
+                            <summary className="cursor-pointer text-text-muted">
+                              change {a.state.replace(/_/g, ' ').toLowerCase()}&hellip;
+                            </summary>
+                            <form action={setState} className="mt-1 space-y-1">
+                              <input type="hidden" name="id" value={a.alertId} />
+                              <input type="hidden" name="from" value={a.state} />
+                              <input
+                                name="note" required maxLength={500}
+                                placeholder="Why — kept in the audit log"
+                                className="w-full rounded border bg-bg-elevated px-2 py-1 text-xs"
+                              />
+                              <div className="flex flex-wrap gap-1 sm:justify-end">
+                                {actions.filter((st) => st !== a.state).map((st) => (
+                                  <button key={st} name="state" value={st} className="btn px-2 py-1 text-xs">
+                                    {st.replace(/_/g, ' ').toLowerCase()}
+                                  </button>
+                                ))}
+                              </div>
+                            </form>
+                          </details>
+                        ) : (
+                          <span className="text-xs text-text-muted">
+                            {a.state.replace(/_/g, ' ').toLowerCase()} &mdash; only an ADMIN can change this, with a note
+                          </span>
+                        )
                       ) : (
-                        actions.map((st) => (
+                        actions.filter((st) => st !== a.state).map((st) => (
                           <form key={st} action={setState}>
                             <input type="hidden" name="id" value={a.alertId} />
+                            <input type="hidden" name="from" value={a.state} />
                             <input type="hidden" name="state" value={st} />
                             <button
                               className={`btn px-2 py-1 text-xs ${

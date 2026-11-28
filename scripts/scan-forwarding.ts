@@ -9,17 +9,19 @@
  * Run manually:  sudo -u warden npx tsx scripts/scan-forwarding.ts
  */
 import { spawn } from 'node:child_process';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, WardenRiskState } from '@prisma/client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
+import { spareConfirmed } from '../src/lib/triage-guards';
 import {
   parseForwardingAddresses,
   parseDelegates,
   parseActiveForward,
   itemReasons,
+  reappearance,
   type PersistItem
 } from '../src/lib/forwarding-watch';
 import { sendMail, forwardDigest } from '../src/lib/mailer';
-import { gamCompleted, isTransientGamError } from '../src/lib/gam';
+import { gamCompleted, isTransientGamError, assertGamPath } from '../src/lib/gam';
 import { errText } from '../src/lib/errors';
 
 const prisma = new PrismaClient();
@@ -35,6 +37,8 @@ function gamRaw(
   timeoutMs = 1_800_000
 ): Promise<{ out: string; stderr: string; code: number; timedOut: boolean }> {
   return new Promise((resolve) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS — never "no forwarding found".
+    assertGamPath(gamPath);
     let out = '';
     let err = '';
     let timedOut = false;
@@ -130,17 +134,44 @@ export async function run() {
         .catch(() => undefined);
       if (it.external) newExternal.push(it);
     } else {
-      // A previously-removed external item coming back is a fresh event worth surfacing again.
-      const reappeared = !prev.active && it.external;
+      // A previously-removed external item coming back is a fresh event worth surfacing again —
+      // but a scheduled job never moves a confirmed verdict. Whoever holds a compromised mailbox
+      // could otherwise remove the forward and add it back across two scans, and the confirmed
+      // BEC record would drop to NEW, where any RESPONDER can mark it BENIGN (review finding).
+      // The digest still says it is back; the confirmed row keeps its state, and the audit says so.
+      const { reappeared, held, state } = reappearance(prev, it.external);
+      // What the scan saw is always written. The state is not: `prev` was read before this loop,
+      // and a responder may confirm the item in between, so NEW is a conditional write on the state
+      // this run read — and never onto a confirmed verdict (CLAUDE.md, S7 shape).
       await prisma.wardenForwardItem
         .update({
           where: { id: prev.id },
-          data: {
-            lastSeen: now, active: true, external: it.external, detail: it.detail ?? null, reasons,
-            ...(reappeared ? { state: 'NEW' } : {})
-          }
+          data: { lastSeen: now, active: true, external: it.external, detail: it.detail ?? null, reasons }
         })
         .catch(() => undefined);
+      let stateHeld = held;
+      if (state) {
+        const moved = await prisma.wardenForwardItem
+          .updateMany({
+            where: { id: prev.id, AND: [{ state: prev.state }, spareConfirmed(Object.values(WardenRiskState), null)] },
+            data: { state }
+          })
+          .catch((e) => {
+            console.error(`forwardwatch: ${it.mailbox} ${it.kind} ${it.target} not moved to ${state}: ${errText(e)}`);
+            return null;
+          });
+        if (moved && moved.count === 0) stateHeld = true;
+      }
+      if (stateHeld) {
+        await prisma.wardenAudit.create({
+          data: {
+            operator: 'system:forwardwatch', action: 'forward_reappeared_HELD', target: it.mailbox,
+            detail: held
+              ? `${it.kind} ${it.target} is back after being removed; it stays ${prev.state} — a scheduled scan never moves a confirmed verdict`
+              : `${it.kind} ${it.target} is back after being removed; its state changed from ${prev.state} while this scan ran, so the scan left it as it is`
+          }
+        }).catch((e) => console.error(`audit of forward_reappeared_HELD for ${it.mailbox} failed: ${errText(e)}`));
+      }
       if (reappeared) newExternal.push(it);
     }
   }

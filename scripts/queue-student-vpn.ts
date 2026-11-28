@@ -15,6 +15,7 @@
 import { spawnSync } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import { getSettings } from '../src/lib/settings';
+import { assertGamPath } from '../src/lib/gam';
 import { errText } from '../src/lib/errors';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
 import { parseBuildingMap, buildingAdminFor, duringSchoolHours } from '../src/lib/verify';
@@ -23,6 +24,9 @@ const prisma = new PrismaClient();
 
 /** Directory building + OU for a student, from GAM. One quick per-student read. */
 function directoryInfo(gamPath: string, email: string): { ou: string | null; building: string | null } {
+  // gamPath is an ADMIN-editable setting; a refused path THROWS and fails the run, rather than
+  // queueing notices with no building as though the directory had none.
+  assertGamPath(gamPath);
   const r = spawnSync(gamPath, ['info', 'user', email, 'fields', 'orgunitpath,organizations'], {
     encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024
   });

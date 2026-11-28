@@ -21,6 +21,8 @@ import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { errText } from './errors';
+import { executableReason, AI_ALLOWED_DIRS, type ExecutablePolicy } from './exec-path';
 
 export type AiStatus = 'ok' | 'disabled' | 'unavailable' | 'timeout' | 'bad_output';
 
@@ -35,7 +37,7 @@ export interface AiSettings {
   enabled: boolean;
   /** Which agent CLI to run: 'claude' (default) or 'codex'. Drives the effective command. */
   engine?: string;
-  command: string[]; // custom override; e.g. ["claude","-p","{prompt}","--output-format","json"]
+  command: string[]; // custom override; only argv[0] (the program) is used, e.g. ["/usr/local/bin/claude"]
   timeoutSeconds: number;
 }
 
@@ -56,10 +58,16 @@ export interface AiSettings {
  *           working directory below is deliberately not a repository.
  *
  * The working directory and environment are pinned in `invoke` for the same reason.
+ *
+ * The PROMPT is not an argument. It used to be substituted into argv as `{prompt}` — a report
+ * body of up to 6,000 characters, or the assistant's snapshot of district data — and argv is
+ * world-readable on Linux (`ps`, /proc/<pid>/cmdline) for as long as the CLI runs. `invoke`
+ * writes it to the child's stdin instead: `claude -p` with no positional prompt reads stdin,
+ * and `codex exec -` reads its prompt from stdin.
  */
 export const AI_FIXED_ARGS: Record<string, string[]> = {
-  claude: ['-p', '{prompt}', '--output-format', 'json', '--tools', '', '--setting-sources', 'user', '--strict-mcp-config'],
-  codex: ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '{prompt}']
+  claude: ['-p', '--output-format', 'json', '--tools', '', '--setting-sources', 'user', '--strict-mcp-config'],
+  codex: ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-']
 };
 
 /** The default program per engine; a custom `ai.command` may replace only the program. */
@@ -90,16 +98,27 @@ export function resolveAiCommand(s: AiSettings): string[] {
  * Codex (`codex`). Anything else (/bin/sh, curl, …) would be host code execution as the warden
  * user, which holds the GAM key. This is one layer; AI_FIXED_ARGS and the spawn options in
  * `invoke` are the others.
+ *
+ * The NAME alone is not enough: a basename check accepted /tmp/claude, which is any program
+ * at all that someone managed to save under that name. So the program must also be a bare
+ * `claude`/`codex` resolved through the service's PATH (set by the unit file, not a setting),
+ * or an absolute, canonical path inside an install directory — see exec-path.ts.
  */
 export const AI_ALLOWED_BINARIES = ['claude', 'codex'] as const;
-export function aiCommandReason(command: string[] | undefined): string | null {
+export const AI_EXECUTABLE: ExecutablePolicy = {
+  name: 'AI command',
+  basenames: AI_ALLOWED_BINARIES,
+  allowedDirs: AI_ALLOWED_DIRS,
+  allowBareName: true
+};
+export function aiCommandReason(command: string[] | undefined, platform?: NodeJS.Platform): string | null {
   const bin = String(command?.[0] ?? '').trim();
   if (!bin) return 'No AI command is set.';
   const base = bin.replace(/\\/g, '/').split('/').pop() ?? bin;
   if (!(AI_ALLOWED_BINARIES as readonly string[]).includes(base)) {
-    return `AI command must run a supported agent CLI (${AI_ALLOWED_BINARIES.join(' or ')}), not "${base}". The flags are configurable; the program is not.`;
+    return `AI command must run a supported agent CLI (${AI_ALLOWED_BINARIES.join(' or ')}), not "${base}". The flags are fixed; only the program's location can be set.`;
   }
-  return null;
+  return executableReason(bin, { ...AI_EXECUTABLE, platform });
 }
 
 /** One at a time. See note above. */
@@ -148,23 +167,26 @@ async function invoke(settings: AiSettings, prompt: string): Promise<AiResult<st
 
   // The engine (claude|codex) picks the command; a custom one is used only if its program matches.
   const command = resolveAiCommand(settings);
-  // The program is allow-listed (see AI_ALLOWED_BINARIES). A disallowed binary never spawns.
+  // The program is allow-listed by name AND location (aiCommandReason). A disallowed one never spawns.
   const reason = aiCommandReason(command);
   if (reason) return { status: 'unavailable', error: reason };
 
-  const [bin, ...rest] = command;
-  const args = rest.map((a) => a.replace('{prompt}', prompt));
+  // The argv is fixed and carries no prompt: anyone on the host can read a process's argv.
+  const [bin, ...args] = command;
 
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], cwd: aiWorkingDir(), env: aiEnv() as NodeJS.ProcessEnv });
-    } catch {
-      return resolve({ status: 'unavailable', error: `cannot spawn ${bin}` });
+      // stdin is a pipe because the prompt is written to it (see AI_FIXED_ARGS); stdout and
+      // stderr are both drained below, never left as unread pipes.
+      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], cwd: aiWorkingDir(), env: aiEnv() as NodeJS.ProcessEnv });
+    } catch (e) {
+      return resolve({ status: 'unavailable', error: `cannot spawn ${bin}: ${errText(e)}` });
     }
 
     let out = '';
     let err = '';
+    let pipeErr = '';
     let done = false;
 
     const timer = setTimeout(() => {
@@ -177,11 +199,27 @@ async function invoke(settings: AiSettings, prompt: string): Promise<AiResult<st
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err += d));
 
-    child.on('error', () => {
+    // A CLI that exits before reading its whole prompt (an expired session, a rejected flag)
+    // makes the stdin write fail with EPIPE. Unhandled, that 'error' event crashes the server;
+    // handled, it still means the model never saw the full prompt (or we never saw the full
+    // reply), so an exit 0 after it is reported as a failure — never as an answer.
+    const pipes: Array<[string, NodeJS.EventEmitter]> = [['stdin', child.stdin], ['stdout', child.stdout], ['stderr', child.stderr]];
+    for (const [name, s] of pipes) {
+      s.on('error', (e: unknown) => {
+        if (!pipeErr) pipeErr = `${name}: ${errText(e)}`;
+      });
+    }
+    try {
+      child.stdin.end(prompt, 'utf8');
+    } catch (e) {
+      if (!pipeErr) pipeErr = `stdin: ${errText(e)}`;
+    }
+
+    child.on('error', (e) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ status: 'unavailable', error: `cannot spawn ${bin}` });
+      resolve({ status: 'unavailable', error: `cannot spawn ${bin}: ${errText(e)}` });
     });
 
     child.on('close', (code) => {
@@ -192,6 +230,7 @@ async function invoke(settings: AiSettings, prompt: string): Promise<AiResult<st
         // Most often: the session expired. Surfaced to the UI as "AI unavailable".
         return resolve({ status: 'unavailable', error: err.slice(0, 500) || `exit ${code}` });
       }
+      if (pipeErr) return resolve({ status: 'unavailable', error: `prompt/reply pipe failed (${pipeErr})` });
       resolve({ status: 'ok', raw: out });
     });
   });

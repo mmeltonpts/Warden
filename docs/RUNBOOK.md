@@ -34,19 +34,31 @@ Order matters — evict the session before resetting, or the attacker's live ses
 1. **Account check** (`/accounts` → the mailbox, or from a sign-in flag): enumerates filters,
    forwarding, forwarding addresses, delegates, app passwords, and OAuth grants — the things
    that **survive a password reset**.
-2. **Evict**, from the account-check job page (RESPONDER/ADMIN, typed-mailbox confirm):
-   1. **Force sign-out** — revokes active sessions (the attacker is logged out now).
-   2. **Reset password** — new random password, shown once here.
+2. **Evict**, from the account-check job page (typed-mailbox confirm; every click is audited
+   before it runs):
+   1. **Force sign-out** — revokes active sessions (the attacker is logged out now). RESPONDER.
+   2. **Reset password** — new random password, shown once here. **ADMIN only.** At night a
+      RESPONDER contains with sign-out + revoke + **suspend**, and an ADMIN resets in the morning.
    3. **Revoke app passwords & OAuth tokens** (deprovision) — the token persistence a reset
-      alone leaves behind.
-3. **Remove persistence the check flagged.** Deleting a hostile **filter**, **forwarding**, or
-   **delegate** is being added as a one-click action; until it ships, remove them by hand:
-   `sudo -u warden -H /opt/gam7/gam user <mailbox> delete filter <id>`,
-   `... forward off`, `... delete forwardingaddress <addr>`, `... delete delegate <email>`.
-   Re-run the account check to confirm it is clean.
+      alone leaves behind. RESPONDER.
+
+   Warden refuses all of these on a Google Workspace super admin, and only a Warden ADMIN may
+   contain a delegated admin (never reset or un-suspend one) — use the Google Admin console.
+   Run the check on the account's primary address; an alias is refused.
+3. **Remove persistence the check flagged** — the one-click **Remove** beside each hostile
+   **filter**, **forwarding** address, **delegate**, or forwarding itself (RESPONDER, with a
+   reason). Re-run the account check to confirm it is clean.
 4. **Sweep any mail the attacker sent** (scope → sweep, as in §1) if they sent from the mailbox.
+   Internal senders are protected from every sweep, so this needs the host to allow it
+   (`WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1`, see the README's sweep limits) and an ADMIN to turn
+   off Settings → "Never sweep internal senders" for the sweep — then turn it back on. The
+   hand-picked list on the scope page follows the same switch. A lure whose subject contains a
+   built-in protected subject ("Heads up: payroll change") is the same shape: the host sets
+   `WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1`, an ADMIN removes that subject from Settings for the
+   sweep, then puts it back.
 5. **Hand the account back.** Give the one-time password to the real user over a trusted channel.
 6. **Suspend** instead of reset only if you need the account frozen (e.g. during HR/legal review).
+   Un-suspending is ADMIN only.
 
 ## 3. A risky sign-in (sign-in risk queue)
 

@@ -9,6 +9,11 @@ import { useFormStatus } from 'react-dom';
  * locks a real person out of, or changes, their account, and a stray click must never be
  * enough. The form still posts to a server action, which re-checks the typed value, so the
  * guard is not only client-side.
+ *
+ * The mailbox is DISPLAY-ONLY here and is deliberately not posted. The server action reads
+ * the target from the job record and compares the typed confirmation against that; it once
+ * trusted a hidden `mailbox` field, which let a crafted post aim a password reset at any
+ * account in the tenant (finding S1).
  */
 function Submit({ label, disabled, danger }: { label: string; disabled: boolean; danger: boolean }) {
   const { pending } = useFormStatus();
@@ -36,6 +41,7 @@ export function ConfirmAction({
   requireReason
 }: {
   action: (formData: FormData) => void | Promise<void>;
+  /** Shown to the operator only; the server binds the target from the job, not from this. */
   mailbox: string;
   actionKey: string;
   label: string;
@@ -87,7 +93,6 @@ export function ConfirmAction({
 
             <form action={action} className="mt-4 space-y-3">
               <input type="hidden" name="action" value={actionKey} />
-              <input type="hidden" name="mailbox" value={mailbox} />
               <input type="hidden" name="confirm" value={typed} />
               {extraFields &&
                 Object.entries(extraFields).map(([k, v]) => (

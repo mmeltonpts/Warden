@@ -3,7 +3,7 @@
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
-  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward, Bot, ArrowUpCircle, Gavel
+  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward, Bot, ArrowUpCircle, Gavel, LockKeyhole
 } from 'lucide-react';
 
 const ITEMS = [
@@ -34,7 +34,8 @@ export function Nav({
   displayName,
   counts,
   brandName = 'Warden',
-  tagline = 'incident response'
+  tagline = 'incident response',
+  restricted = false
 }: {
   role: string;
   displayName: string;
@@ -43,6 +44,11 @@ export function Nav({
   /** Product name and tagline, set in Settings → Branding so a district can rebrand the console. */
   brandName?: string;
   tagline?: string;
+  /**
+   * The account must replace an admin-issued password first. Every other page would bounce
+   * back to /password, so only the footer (Change password / Sign out) is shown.
+   */
+  restricted?: boolean;
 }) {
   // Without this every link rendered identically, so after a ten-minute interruption the
   // only way to tell Reports from Alerts — near-identical screens — was the h1.
@@ -56,7 +62,7 @@ export function Nav({
       </div>
 
       <div className="flex-1 space-y-0.5 p-2">
-        {ITEMS.filter((i) => RANK[role] >= RANK[i.min]).map(({ href, label, icon: Icon }) => {
+        {ITEMS.filter((i) => !restricted && RANK[role] >= RANK[i.min]).map(({ href, label, icon: Icon }) => {
           const active = pathname === href || pathname.startsWith(href + '/');
           const n = counts?.[href] ?? 0;
           return (
@@ -79,6 +85,16 @@ export function Nav({
       <div className="border-t p-3 text-xs">
         <div className="truncate font-medium">{displayName}</div>
         <div className="mb-2 text-text-muted">{role}</div>
+        {/* Every role can change its own password; until this existed nobody could (S5). */}
+        <Link
+          href="/password"
+          aria-current={pathname === '/password' ? 'page' : undefined}
+          className={`mb-1.5 flex items-center gap-1.5 hover:text-text-primary ${
+            pathname === '/password' ? 'font-medium text-text-primary' : 'text-text-muted'
+          }`}
+        >
+          <LockKeyhole size={13} /> Change password
+        </Link>
         <form action="/api/auth/logout" method="post">
           <button className="flex items-center gap-1.5 text-text-muted hover:text-text-primary">
             <LogOut size={13} /> Sign out

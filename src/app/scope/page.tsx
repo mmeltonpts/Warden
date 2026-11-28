@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
+import { sweepCaps, sweepLimits } from '@/lib/sweep-gate';
 import { AlertTriangle } from 'lucide-react';
 import { QueryBuilder } from './QueryBuilder';
 
@@ -23,6 +24,8 @@ export default async function ScopePage({
   const { error, query: prefill } = await searchParams;
 
   const s = await getSettings(prisma);
+  // The per-sweep ceilings a scope will be held to if it is swept, shown up front (S3).
+  const limits = sweepLimits(s);
   const iocs = await prisma.wardenIoc.findMany({
     where: { kind: 'LURE_STRING' },
     orderBy: { addedAt: 'desc' },
@@ -67,7 +70,7 @@ export default async function ScopePage({
       )}
 
       <form action={createScope} className="card space-y-3">
-        <QueryBuilder prefill={prefill ?? ''} />
+        <QueryBuilder prefill={prefill ?? ''} protectedSubjects={s.protectedSubjects} />
 
         <div className="flex items-end gap-4">
           <label className="text-sm">
@@ -97,6 +100,24 @@ export default async function ScopePage({
               a URL — a scan for <code className="mono">downloaddocc.com</code> returned zero hits
               for a domain provably present in message bodies. Use a distinctive phrase, then
               confirm payloads by reading bodies.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-start gap-2">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" style={{ color: 'rgb(var(--warning))' }} />
+          <div>
+            <strong>
+              A sweep acts only in the mailboxes its scope found &mdash; at most {limits.maxMailboxes},
+              and {limits.maxPerMailbox} messages per mailbox &mdash; and must run within{' '}
+              {limits.maxScopeAgeMinutes} minutes of the scope finishing.
+            </strong>
+            <p className="mt-1 text-text-muted">
+              A scope wider than that cannot be swept &mdash; narrow the query rather than
+              looking for a way around it. A copy that arrives in another mailbox after the scope
+              is not swept; the verify reports it, and a fresh scope picks it up. The messages per
+              mailbox is the Settings value, which can be raised up to the host ceiling of{' '}
+              {sweepCaps().maxPerMailbox}; the mailbox ceiling, that maximum and the time window are
+              set on the host, not in Settings.
             </p>
           </div>
         </div>

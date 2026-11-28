@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { Wand2 } from 'lucide-react';
+import { sweepQueryReason } from '@/lib/sweep-gate';
 
 /**
  * The Gmail query field plus an optional dropdown helper that assembles a safe query from
@@ -10,7 +11,14 @@ import { Wand2 } from 'lucide-react';
  * the sweep guard rails are unchanged. The helper deliberately pushes a lure phrase or subject,
  * never sender alone, because a sender-only sweep is refused downstream for good reason.
  */
-export function QueryBuilder({ prefill = '' }: { prefill?: string }) {
+export function QueryBuilder({
+  prefill = '',
+  protectedSubjects = []
+}: {
+  prefill?: string;
+  /** The effective protected subjects (built-ins plus Settings), for the sweep-refusal preview. */
+  protectedSubjects?: string[];
+}) {
   const [query, setQuery] = useState(prefill);
   const [open, setOpen] = useState(!prefill);
   const [phrase, setPhrase] = useState('');
@@ -20,7 +28,10 @@ export function QueryBuilder({ prefill = '' }: { prefill?: string }) {
   const [anywhere, setAnywhere] = useState(true);
   const [attach, setAttach] = useState(false);
 
-  const q = (s: string) => s.trim().replace(/"/g, '');
+  // Quotes (and their curly look-alikes) would end the phrase early, and invisible characters
+  // pasted with a subject make the sweep gate refuse the query as a guess (sweepQueryReason). So
+  // does a backslash before the closing quote (`"lure\"`), which Gmail may read as an escaped quote.
+  const q = (s: string) => s.replace(/["\\\u00AB\u00BB\u201C-\u201F\u2033\u2036\u301D-\u301F\uFF02]|\p{Cf}/gu, '').trim();
   function build() {
     const parts: string[] = [];
     if (phrase.trim()) parts.push(`"${q(phrase)}"`);
@@ -33,6 +44,10 @@ export function QueryBuilder({ prefill = '' }: { prefill?: string }) {
   }
 
   const senderOnly = !!from.trim() && !phrase.trim() && !subject.trim();
+  // The same rule the sweep is held to (sweepQueryReason, also behind assertSweepSafe), shown
+  // while typing: a 15-minute scope of a query that can never be swept should be a choice the
+  // operator makes knowingly, not a refusal they discover afterwards on the job page.
+  const sweepWarning = query.trim() ? sweepQueryReason(query, protectedSubjects) : null;
 
   return (
     <div className="space-y-2">
@@ -48,6 +63,12 @@ export function QueryBuilder({ prefill = '' }: { prefill?: string }) {
           className="w-full rounded border bg-bg-elevated px-3 py-2 text-sm mono"
         />
       </label>
+      {sweepWarning && (
+        <p className="text-xs" style={{ color: 'rgb(var(--warning))' }}>
+          A scope is read-only, so this will still run &mdash; but a sweep from it would be
+          refused: {sweepWarning}
+        </p>
+      )}
 
       <button
         type="button"

@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
+import { assertGamPath } from '../src/lib/gam';
 import { summarizeSent, isBlast, blastReasons } from '../src/lib/exfil';
 import { sendMail, riskDigest } from '../src/lib/mailer';
 import { errText } from '../src/lib/errors';
@@ -20,6 +21,8 @@ const prisma = new PrismaClient();
 
 function gam(gamPath: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS like any failed read.
+    assertGamPath(gamPath);
     const chunks: Buffer[] = [];
     const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
     c.stdout.on('data', (d) => chunks.push(Buffer.from(d)));
@@ -35,6 +38,9 @@ export async function run() {
   const cfg = s.exfilWatch;
   if (!cfg.enabled) return 'disabled';
   if (!s.domains.staff) return 'no staff domain configured';
+  // Checked up front as well as in gam(): each mailbox's read failure is logged and skipped
+  // below, so a refused path would otherwise finish as a quiet "nothing flagged".
+  assertGamPath(s.gamPath);
 
   // "External" is outside EVERY district domain, so both staff and student domains count as
   // internal when deciding whether a recipient is an outside address.

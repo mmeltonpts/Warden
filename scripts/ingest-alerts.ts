@@ -25,9 +25,11 @@
  *
  * Read-only against Google.
  */
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, WardenAlertState } from '@prisma/client';
+import { spareConfirmed } from '../src/lib/triage-guards';
 import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
+import { assertGamPath } from '../src/lib/gam';
 import { splitCsv } from '../src/lib/worker';
 import { extractPayloadHosts, extractPayloadUrls, dedupeKey, parseReportBody } from '../src/lib/reports';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
@@ -71,6 +73,8 @@ function argDays(): number | null {
 /** stderr inherited, never left as an unread pipe — see CLAUDE.md. */
 function gam(gamPath: string, args: string[], timeoutMs = 900_000): Promise<string> {
   return new Promise((resolve) => {
+    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 alerts.
+    assertGamPath(gamPath);
     let out = '';
     const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'inherit'] });
     const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);
@@ -124,6 +128,8 @@ export async function run(opts: { days?: number } = {}) {
   let suppressed = 0;
   let fetched = 0;
   let merged = 0;
+  /** Report-to-alert mirrors that left a confirmed alert verdict as it was. */
+  let heldConfirmed = 0;
   let rdapHits = 0;
   const newIds: string[] = [];
   let anonymizers = 0;
@@ -347,11 +353,18 @@ export async function run(opts: { days?: number } = {}) {
               : {})
           }
         });
-        // The report is the single place this gets judged, so mirror its verdict here.
-        await prisma.wardenAlert.update({
-          where: { alertId },
-          data: { state: twin.state as never, notes: `Same event as an existing report from ${data.recipient}. Triaged in Reports.` }
+        // The report is the single place this gets judged, so mirror its verdict here — but a
+        // job never takes an alert out of a confirmed verdict (spareConfirmed, role null), and a
+        // report still NEW has no verdict to mirror: copying it would reset a triaged alert to NEW.
+        // This used to be an unconditional update on every ingest run (S7 review).
+        const m = await prisma.wardenAlert.updateMany({
+          where: { alertId, ...spareConfirmed(Object.values(WardenAlertState), null) },
+          data: {
+            ...(twin.state !== 'NEW' ? { state: twin.state as WardenAlertState } : {}),
+            notes: `Same event as an existing report from ${data.recipient}. Triaged in Reports.`
+          }
         });
+        if (m.count === 0) heldConfirmed++;
         merged++;
       } else {
         await prisma.wardenReport.upsert({
@@ -363,7 +376,12 @@ export async function run(opts: { days?: number } = {}) {
         // Keep the alert row in step with whatever the report now says.
         const rep = await prisma.wardenReport.findUnique({ where: { msgId }, select: { state: true } });
         if (rep && rep.state !== 'NEW') {
-          await prisma.wardenAlert.update({ where: { alertId }, data: { state: rep.state as never } });
+          // Same rule as the twin mirror above: never out of a confirmed alert verdict.
+          const m = await prisma.wardenAlert.updateMany({
+            where: { alertId, ...spareConfirmed(Object.values(WardenAlertState), null) },
+            data: { state: rep.state as WardenAlertState }
+          });
+          if (m.count === 0) heldConfirmed++;
         }
         asReports++;
       }
@@ -371,6 +389,7 @@ export async function run(opts: { days?: number } = {}) {
   }
 
   console.log(`\n${seen} alerts returned, ${written} stored, ${asReports} also filed as reports`);
+  if (heldConfirmed) console.log(`${heldConfirmed} report verdict(s) not mirrored onto an alert already confirmed`);
   if (byType.size) {
     console.log('\nstored by type:');
     for (const [t, n] of [...byType.entries()].sort((a, b) => b[1] - a[1])) {

@@ -16,6 +16,8 @@
 import { PrismaClient } from '@prisma/client';
 import { spawn } from 'node:child_process';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
+import { assertGamPath, gamPathReason } from '../src/lib/gam';
+import { errText } from '../src/lib/errors';
 import { sendMail } from '../src/lib/mailer';
 import { kb4Health } from '../src/lib/knowbe4';
 
@@ -28,6 +30,14 @@ const add = (state: State, name: string, detail: string) => rows.push({ state, n
 
 function gam(gamPath: string, args: string[], timeoutMs = 90_000): Promise<string> {
   return new Promise((resolve) => {
+    // gamPath is an ADMIN-editable setting: never spawn it unless it is the installed GAM. The
+    // reason comes back as an ERROR line, which the GAM auth row reports as a failure.
+    try {
+      assertGamPath(gamPath);
+    } catch (e) {
+      resolve(`ERROR: ${errText(e)}`);
+      return;
+    }
     let out = '';
     const c = spawn(gamPath, args);
     const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);
@@ -53,12 +63,22 @@ async function main() {
   add('ok', 'Database', `${users} active users, ${reports} reports, ${baselines} baselines`);
 
   // ── GAM authentication ─────────────────────────────────────────────────────
-  const dom = await gam(s.gamPath, ['info', 'domain']);
-  if (/ERROR|No Client Access|Not Found/i.test(dom) || !dom.trim()) {
-    add('fail', 'GAM auth', dom.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 160));
+  // The path is checked once, up front. A refused path, or GAM that cannot authenticate, means
+  // nothing below that needs GAM was checked — and an ERROR from a GAM that never ran must not be
+  // read as "this group does not exist" (empty is not failed; failed is not "no").
+  const pathWhy = gamPathReason(s.gamPath);
+  let gamOk = false;
+  if (pathWhy) {
+    add('fail', 'GAM auth', `GAM did not run — ${pathWhy}`);
   } else {
-    const m = dom.match(/Customer ID:\s*(\S+)/i);
-    add('ok', 'GAM auth', `domain reachable${m ? `, customer ${m[1]}` : ''}`);
+    const dom = await gam(s.gamPath, ['info', 'domain']);
+    if (/ERROR|No Client Access|Not Found/i.test(dom) || !dom.trim()) {
+      add('fail', 'GAM auth', dom.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 160));
+    } else {
+      gamOk = true;
+      const m = dom.match(/Customer ID:\s*(\S+)/i);
+      add('ok', 'GAM auth', `domain reachable${m ? `, customer ${m[1]}` : ''}`);
+    }
   }
 
   // ── report addresses ───────────────────────────────────────────────────────
@@ -69,8 +89,14 @@ async function main() {
       add('warn', `Report target ${a}`, 'external domain — backfill only, remove once history is ingested');
       continue;
     }
+    if (!gamOk) {
+      add('skip', `Report group ${a}`, 'not checked — GAM auth failed above');
+      continue;
+    }
     const g = await gam(s.gamPath, ['info', 'group', a]);
-    if (/Does not exist|ERROR|not found/i.test(g)) {
+    if (/^ERROR: /.test(g)) {
+      add('fail', `Report group ${a}`, `could not check: ${g.slice(7, 167)}`);
+    } else if (/Does not exist|ERROR|not found/i.test(g)) {
       add('fail', `Report group ${a}`, 'does not exist — the PAB would be delivering nowhere');
     } else {
       const members = (g.match(/Members:\s*(\d+)/i) ?? [])[1];

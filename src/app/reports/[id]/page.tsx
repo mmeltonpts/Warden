@@ -8,6 +8,11 @@ import { defang } from '@/lib/reports';
 import { getSettings } from '@/lib/settings';
 import { triageMessage, triageBody, type TriageVerdict } from '@/lib/ai';
 import { ArrowLeft, TriangleAlert, Sparkles } from 'lucide-react';
+import { WardenAlertState, WardenReportState } from '@prisma/client';
+import { errText } from '@/lib/errors';
+import {
+  canTransition, confirmedIn, isConfirmed, parseState, readNote, spareConfirmed, transitionDetail, triageErrorText
+} from '@/lib/triage-guards';
 import { PendingButton } from '@/components/PendingButton';
 
 export const dynamic = 'force-dynamic';
@@ -28,10 +33,18 @@ const AI_EXPLAIN: Record<string, string> = {
 
 const STATES = ['NEW', 'TRIAGED', 'CONFIRMED_PHISH', 'SPAM', 'KNOWN_GOOD', 'BENIGN', 'DUPLICATE'] as const;
 
-export default async function ReportDetail({ params }: { params: Promise<{ id: string }> }) {
+export default async function ReportDetail({
+  params,
+  searchParams
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ error?: string }>;
+}) {
   const user = await currentUser();
   if (!user) redirect('/login');
   const { id } = await params;
+  const { error } = await searchParams;
+  const errorMsg = triageErrorText(error);
 
   const report = await prisma.wardenReport.findUnique({ where: { id } });
   if (!report) notFound();
@@ -64,34 +77,102 @@ export default async function ReportDetail({ params }: { params: Promise<{ id: s
       })
     : 0;
 
+  /**
+   * One report, one verdict — the same policy as risk and alerts (canTransition in
+   * src/lib/triage-guards.ts). S7 review: this setter checked only that someone was signed in,
+   * wrote `next as never` unconditionally, and copied it onto the Alert Center twin with an
+   * unconditional update. An ANALYST clicking "benign" moved a CONFIRMED_PHISH report AND its
+   * confirmed alert, and retention then cleared the report body. Now: leaving CONFIRMED_PHISH
+   * takes an ADMIN and a reason (kept in the audit row); the write is conditional on the state
+   * this page rendered; and the mirror leaves a confirmed alert alone unless this move was that
+   * ADMIN override.
+   */
   async function setState(formData: FormData) {
     'use server';
     const u = await currentUser();
     if (!u) redirect('/login');
-    const next = String(formData.get('state'));
-    const rid = String(formData.get('id'));
-    const r = await prisma.wardenReport.update({
-      where: { id: rid },
-      data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
+    const rid = String(formData.get('id') ?? '');
+    const back = (code: string) => `/reports/${encodeURIComponent(rid)}?error=${code}`;
+    const states = Object.values(WardenReportState);
+    const from = parseState(formData.get('from'), states);
+    const next = parseState(formData.get('state'), states);
+    if (!from || !next) redirect(back('invalid'));
+    const note = readNote(formData.get('note'));
+    const d = canTransition(u.role, from, next, note);
+    if (!d.ok) {
+      if (d.reason === 'unchanged') return;
+      redirect(back(d.reason));
+    }
+    const res = await prisma.wardenReport.updateMany({
+      where: { id: rid, state: from },
+      data: { state: next, reviewedBy: u.email, reviewedAt: new Date() }
     });
-    // Keep the Alert Center twin in step — one event, one decision.
-    if (r.alertId) {
-      await prisma.wardenAlert.update({
-        where: { alertId: r.alertId },
-        data: { state: next as never, reviewedBy: u.email, reviewedAt: new Date() }
-      }).catch(() => undefined);
+    if (res.count === 0) redirect(back('changed'));
+    const r = await prisma.wardenReport.findUnique({
+      where: { id: rid },
+      select: { alertId: true, originalSubject: true, msgId: true }
+    });
+
+    // Keep the Alert Center twin in step — one event, one decision — for verdicts the alert
+    // enum has, and never out of a confirmed alert verdict unless this move was the ADMIN
+    // override whose reason is recorded below.
+    const alertNext = parseState(next, Object.values(WardenAlertState));
+    if (r?.alertId && alertNext) {
+      const mirrored = await prisma.wardenAlert
+        .updateMany({
+          where: {
+            alertId: r.alertId,
+            ...spareConfirmed(Object.values(WardenAlertState), d.override ? u.role : null, note)
+          },
+          data: { state: alertNext, reviewedBy: u.email, reviewedAt: new Date() }
+        })
+        .catch((e) => ({ count: -1, error: errText(e) }));
+      if ('error' in mirrored) {
+        // Do not swallow. Record it where a post-mortem will find it.
+        await prisma.wardenAudit.create({
+          data: {
+            operator: u.email, action: 'report_mirror_FAILED', target: r.alertId,
+            detail: `report ${rid} set to ${next} but the mirrored alert did not follow: ${mirrored.error}`
+          }
+        });
+      } else if (mirrored.count === 0) {
+        // Held back on purpose — say so, so "one event, one decision" is not silently untrue. But
+        // only when a confirmed alert that differs from this verdict is really there: 0 rows also
+        // means the twin is already in this confirmed state, or no longer exists, and a HELD row
+        // then claims a verdict was held back when nothing was (review finding). Same guard as
+        // alert_mirror_HELD on alerts/[id].
+        const held = await prisma.wardenAlert.count({
+          where: {
+            alertId: r.alertId,
+            state: { in: confirmedIn(Object.values(WardenAlertState)).filter((st) => st !== alertNext) }
+          }
+        });
+        if (held) {
+          await prisma.wardenAudit.create({
+            data: {
+              operator: u.email, action: 'report_mirror_HELD', target: r.alertId,
+              detail:
+                `report ${rid} set to ${next}; the mirrored alert keeps its confirmed verdict — only an ` +
+                'ADMIN changing a confirmed verdict, with a note, moves it'
+            }
+          });
+        }
+      }
     }
     await prisma.wardenAudit.create({
       data: {
         operator: u.email,
         action: `report:${next}`,
-        target: r.originalSubject ?? r.msgId,
-        resultCount: 1
+        target: r?.originalSubject ?? r?.msgId ?? rid,
+        resultCount: 1,
+        detail: `report ${rid}: ${transitionDetail(from, next, d, note)}`
       }
     });
     revalidatePath(`/reports/${rid}`);
     revalidatePath('/reports');
     revalidatePath('/alerts');
+    // Clear a stale refusal banner once a change has gone through.
+    if (error) redirect(`/reports/${encodeURIComponent(rid)}`);
   }
 
   /**
@@ -206,17 +287,52 @@ export default async function ReportDetail({ params }: { params: Promise<{ id: s
         </table>
       </div>
 
-      <div className="flex flex-wrap gap-1.5">
-        {STATES.filter((s) => s !== report.state).map((s) => (
-          <form key={s} action={setState}>
+      {errorMsg && (
+        <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+          <strong className="text-danger">{errorMsg}</strong>
+        </div>
+      )}
+
+      {/* `from` is the state shown here; setState writes only if the report is still in it. A
+          confirmed verdict is an incident record: ADMIN only, with a reason. */}
+      {isConfirmed(report.state) ? (
+        user.role === 'ADMIN' ? (
+          <form action={setState} className="card space-y-2">
+            <div className="text-sm font-medium">Change this confirmed verdict</div>
             <input type="hidden" name="id" value={report.id} />
-            <input type="hidden" name="state" value={s} />
-            <button className={`btn text-xs ${s === 'CONFIRMED_PHISH' ? 'btn-verdict' : ''}`}>
-              mark {s.replace('_', ' ').toLowerCase()}
-            </button>
+            <input type="hidden" name="from" value={report.state} />
+            <input
+              name="note" required maxLength={500}
+              placeholder="Why — kept in the audit log"
+              className="w-full rounded border bg-bg-elevated px-3 py-1.5 text-xs"
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {STATES.filter((s) => s !== report.state).map((s) => (
+                <button key={s} name="state" value={s} className="btn text-xs">
+                  mark {s.replace('_', ' ').toLowerCase()}
+                </button>
+              ))}
+            </div>
           </form>
-        ))}
-      </div>
+        ) : (
+          <p className="text-xs text-text-muted">
+            Confirmed phish &mdash; only an ADMIN can change this verdict, with a note saying why.
+          </p>
+        )
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {STATES.filter((s) => s !== report.state).map((s) => (
+            <form key={s} action={setState}>
+              <input type="hidden" name="id" value={report.id} />
+              <input type="hidden" name="from" value={report.state} />
+              <input type="hidden" name="state" value={s} />
+              <button className={`btn text-xs ${s === 'CONFIRMED_PHISH' ? 'btn-verdict' : ''}`}>
+                mark {s.replace('_', ' ').toLowerCase()}
+              </button>
+            </form>
+          ))}
+        </div>
+      )}
 
       {(urls.length > 0 || hosts.length > 0) && (
         <div className="card space-y-2">

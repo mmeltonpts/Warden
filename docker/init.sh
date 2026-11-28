@@ -85,4 +85,9 @@ cat <<EOF
 
   Then, for GAM:  docker compose run --rm warden gam-setup
 
+  Check once signed in: the Audit page's "login ... from <ip>" rows must show YOUR address. If
+  they show a Docker bridge gateway (172.x.x.1), Docker is relaying connections, every client
+  shares one sign-in throttle, and the allow list cannot tell them apart. See the note in
+  docker/Caddyfile. Leave 172.16.0.0/12 out of the allowed networks unless your LAN uses it.
+
 EOF

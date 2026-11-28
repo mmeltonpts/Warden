@@ -42,6 +42,13 @@ describe('canAutoClose', () => {
     expect(canAutoClose({ ...clean, state: 'INVESTIGATING' }, opts)).toBe(false);
     expect(canAutoClose({ ...clean, state: 'BENIGN' }, opts)).toBe(false);
   });
+  it('never closes a confirmed compromise, however clean and old the scan', () => {
+    // Retention deletes BENIGN flags, so auto-closing one of these would destroy the incident record.
+    const old = { ...clean, state: 'CONFIRMED_COMPROMISE', createdAt: minsAgo(60 * 24 * 30) };
+    expect(canAutoClose(old, opts)).toBe(false);
+    expect(canAutoClose(old, { ...opts, verifyMinutes: 0 })).toBe(false);
+    expect(canAutoClose({ ...old, state: 'SUPPRESSED' }, opts)).toBe(false);
+  });
   it('never closes a finding or an incomplete scan', () => {
     expect(canAutoClose({ ...clean, notes: '[auto-scan] FOUND: forwarding' }, opts)).toBe(false);
     expect(canAutoClose({ ...clean, notes: '[auto-scan] clean (incomplete)' }, opts)).toBe(false);

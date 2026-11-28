@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { FIELDS, DEFAULTS } from './settings';
-import { SECTIONS, dig, patchFromForm, applyImageFields, missingRequired, fieldsIn } from './settings-form';
+import { SECTIONS, dig, patchFromForm, applyImageFields, missingRequired, fieldsIn, programSettingsProblem, domainSettingsProblem } from './settings-form';
 
 const form = (o: Record<string, string>) => {
   const f = new FormData();
@@ -126,5 +126,49 @@ describe('missingRequired', () => {
   it('sections without required fields never block', () => {
     expect(fieldsIn('Schedule').length).toBeGreaterThan(0);
     expect(missingRequired('Schedule', DEFAULTS as never)).toEqual([]);
+  });
+});
+
+describe('programSettingsProblem — a path the spawn guard would refuse is not saved', () => {
+  it('passes a patch that names no program, or allowed ones', () => {
+    expect(programSettingsProblem({ domains: { staff: 'example.org' } })).toBeNull();
+    expect(programSettingsProblem({ gamPath: '/opt/gam7/gam' })).toBeNull();
+    expect(programSettingsProblem({ ai: { command: ['claude'] } })).toBeNull();
+    expect(programSettingsProblem({ ai: { command: ['/usr/local/bin/codex'] } })).toBeNull();
+    // An emptied program list means "the engine default".
+    expect(programSettingsProblem({ ai: { command: [] } })).toBeNull();
+  });
+  it('refuses a GAM path outside the allow-list, or a blank one', () => {
+    expect(programSettingsProblem({ gamPath: '/bin/bash' })).toMatch(/must name the gam/);
+    expect(programSettingsProblem({ gamPath: '/tmp/gam' })).toMatch(/install directory/);
+    expect(programSettingsProblem({ gamPath: '/opt/../tmp/gam' })).toMatch(/plain absolute path/);
+    expect(programSettingsProblem({ gamPath: '' })).toMatch(/not set/);
+  });
+  it('refuses an AI program that is not claude/codex in an allowed place', () => {
+    expect(programSettingsProblem({ ai: { command: ['/bin/sh'] } })).toMatch(/supported agent CLI/);
+    expect(programSettingsProblem({ ai: { command: ['/tmp/claude'] } })).toMatch(/install directory/);
+  });
+});
+
+describe('domainSettingsProblem — the staff domain goes unquoted into every sweep suffix', () => {
+  it('passes plain domain names and a blank student domain', () => {
+    expect(domainSettingsProblem({ domains: { staff: 'example.org', students: 'students.example.org' } })).toBeNull();
+    expect(domainSettingsProblem({ domains: { staff: 'Example.ORG', students: '' } })).toBeNull();
+    expect(domainSettingsProblem({ gamPath: '/opt/gam7/gam' })).toBeNull();
+  });
+  it('refuses anything that is not a host name', () => {
+    for (const bad of ['example.org OR', 'example.org -subject:x', 'example', '@example.org', 'exa mple.org', '-example.org', 'example.org.']) {
+      expect(domainSettingsProblem({ domains: { staff: bad } })).toMatch(/plain domain name/);
+    }
+    expect(domainSettingsProblem({ domains: { staff: 'example.org', students: 'students.example.org OR' } })).toMatch(/student domain/);
+  });
+  it('does not judge a value re-posted unchanged, so a malformed stored domain cannot make the tab unsaveable', () => {
+    const stored = { staff: '@example.org', students: 'students.example.org.' };
+    expect(domainSettingsProblem({ domains: { staff: '@example.org', students: 'students.example.org.' } }, stored)).toBeNull();
+    expect(domainSettingsProblem({ domains: { staff: ' @Example.org ' } }, stored)).toBeNull();
+    // A NEW value is still held to a plain host name.
+    expect(domainSettingsProblem({ domains: { staff: '@other.org' } }, stored)).toMatch(/plain domain name/);
+    expect(domainSettingsProblem({ domains: { staff: 'example.org OR' } }, { staff: 'example.org' })).toMatch(/plain domain name/);
+    expect(domainSettingsProblem({ domains: { staff: 'example.org OR' } }, { staff: '' })).toMatch(/plain domain name/);
   });
 });
