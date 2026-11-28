@@ -4,7 +4,8 @@
 #
 #   ./docker/init.sh
 #
-# Re-running keeps the existing secrets and offers the current answers as defaults. The
+# Re-running keeps the existing secrets, the destructive gate and the sweep limits, and offers
+# the current answers as defaults. Anything else added to .env by hand is not kept. The
 # database password and WARDEN_MASTER_KEY must never change once data exists: the master
 # key unwraps every credential saved in the console.
 
@@ -73,6 +74,17 @@ WARDEN_MASTER_KEY="${WARDEN_MASTER_KEY:-$(rand)}"
 # Gate on district-wide mail deletion. Leave 0 until you have run a scope and read the
 # preview; set 1 and run "docker compose up -d" to enable sweeps.
 WARDEN_ALLOW_DESTRUCTIVE="${WARDEN_ALLOW_DESTRUCTIVE:-0}"
+
+# Per-sweep limits — host-only gates like the one above, never Settings. Blank = the built-in
+# default: 500 mailboxes, 50 messages per mailbox, a sweep within 60 minutes of its scope.
+# Run "docker compose up -d" after changing one.
+WARDEN_SWEEP_MAX_MAILBOXES="${WARDEN_SWEEP_MAX_MAILBOXES:-}"
+WARDEN_SWEEP_MAX_PER_MAILBOX="${WARDEN_SWEEP_MAX_PER_MAILBOX:-}"
+WARDEN_SWEEP_MAX_SCOPE_AGE_MIN="${WARDEN_SWEEP_MAX_SCOPE_AGE_MIN:-}"
+# 1 lets an ADMIN turn "Never sweep internal senders" off and change the staff domain once set.
+WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS="${WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS:-}"
+# 1 lets an ADMIN remove a built-in protected subject ([Phish Alert], DO NOT OPEN, ...) in Settings.
+WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS="${WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS:-}"
 EOF
 
 cat <<EOF

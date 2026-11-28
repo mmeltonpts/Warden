@@ -38,10 +38,16 @@ ssh -L 8765:localhost:8765 your-warden-host
 sudo -u warden -H claude        # then follow the printed URL to log in
 ```
 
+On a Docker install, run `docker compose run --rm warden claude` on the Docker host instead (not
+`docker compose exec`, which skips the entrypoint and would sign the CLI in as root).
+
 **Prefer OpenAI Codex?** It's the one other allowed program. Choose **Settings → Claude → AI
 engine: codex** and sign in once with `sudo -u warden -H codex login` (or put `OPENAI_API_KEY` in
-the warden-web service environment). You do not edit the CLI command: only its first line (the
-program's location, for an install outside `PATH`) is ever used, and the flags are fixed in code.
+the warden-web service environment). Neither installer installs Codex: on a VM, install it
+yourself where the allow-list accepts it (with the installer's Node, `sudo npm install -g
+@openai/codex` puts it in `/usr/bin`); the Docker image ships only the Claude CLI. You do not
+edit the CLI command: only its first line (the program's location, for an install outside
+`PATH`) is ever used, and the flags are fixed in code.
 Triage and the Assistant then run through Codex instead; everything else — the allow-listed
 binary, the advisory-only posture, the gated sweep flow — is identical.
 

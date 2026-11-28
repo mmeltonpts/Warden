@@ -10,12 +10,14 @@ file district data, credentials, or live indicators in an issue or PR.
 
 ## Design posture
 - **Intranet only.** The console must not be reachable from the internet. nginx/Caddy allow
-  only the configured private ranges; the app listens on loopback behind the proxy.
+  only the configured private ranges; the app listens on loopback behind the proxy (on Docker,
+  on the compose network, with no published port).
 - **Secrets:** three bootstraps in `.env` (`DATABASE_URL`, `SESSION_SECRET`,
   `WARDEN_MASTER_KEY`); everything else is in the database, encrypted at rest with AES-256-GCM
   (`src/lib/crypto.ts`). No credential is ever rendered to the browser in plaintext.
-- **Mail deletion** is gated by a root-owned systemd drop-in (`WARDEN_ALLOW_DESTRUCTIVE`), not
-  by any console setting — a stolen session cannot enable it.
+- **Mail deletion** is gated by a root-owned systemd drop-in (`WARDEN_ALLOW_DESTRUCTIVE`; on
+  Docker, the compose `.env` on the host), not by any console setting — a stolen session cannot
+  enable it.
 - **Sweeps are bounded, and the bounds are host settings too.** One query sweep acts in at most
   500 mailboxes and trashes at most 50 messages per mailbox, and must run within 60 minutes of the
   scope it came from. Over a ceiling, too old, or a scope with no finish time is REFUSED before GAM
@@ -114,10 +116,11 @@ file district data, credentials, or live indicators in an issue or PR.
 - **Login is rate-limited per client address.** 5 failures per email+address and 20 per address,
   each per 15 minutes, lock for 15 minutes — keyed on the EXACT address, so a guesser locks only
   themselves, never an admin at their own desk (an IPv4-mapped address counts as its IPv4). An IPv6
-  /64 — a whole VLAN on an enterprise network — is not one host: it locks only at 100 failures
-  across accounts, and once one email has 5 failures from a /64, attempts for that email from there
-  go one at a time, 30 seconds apart. That slows a guesser rotating privacy addresses without
-  letting a neighbour lock a responder out. Docker caveat: see docker/Caddyfile if the audit log
+  /64 — a whole VLAN on an enterprise network — is not one host: it locks only at 40 failures
+  across accounts in 15 minutes, and once one email has 5 failures from a /64, attempts for that
+  email from there go one at a time — 30 seconds after the last failure, doubling with each further
+  failure up to 15 minutes, remembered for 24 hours and cleared by a successful sign-in. That slows
+  a guesser rotating privacy addresses without letting a neighbour lock a responder out. Docker caveat: see docker/Caddyfile if the audit log
   shows a bridge gateway as every client's address. The
   attempt is counted synchronously before the password is checked, so a burst of parallel POSTs
   gets 5 guesses, not one each. The address is the LAST `X-Forwarded-For` entry (what nginx or

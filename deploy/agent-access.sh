@@ -98,8 +98,8 @@ ${AGENT_USER} ALL=(${APP_USER}) NOPASSWD: /usr/bin/npx, /usr/bin/npm
 # copy it, or hand itself a shell that could.
 ${AGENT_USER} ALL=(ALL) !/bin/su, !/usr/bin/su, !/bin/bash, !/bin/sh, !/usr/bin/sudo -i, \\
     !/usr/bin/passwd, !/usr/sbin/adduser, !/usr/sbin/useradd, !/usr/sbin/usermod, \\
-    !/usr/sbin/visudo, !/bin/cat /opt/gam7/oauth2service.json, \\
-    !/bin/cp /opt/gam7/*, !/usr/bin/tar *gam7*
+    !/usr/sbin/visudo, !/bin/cat /var/lib/warden/.gam/*, \\
+    !/bin/cp /var/lib/warden/.gam/*, !/usr/bin/tar *.gam*
 EOF
 chmod 0440 /etc/sudoers.d/warden-agent
 visudo -cf /etc/sudoers.d/warden-agent >/dev/null || {
@@ -116,9 +116,11 @@ else
   warn "re-run this script to grant job-log read access. Service control works now."
 fi
 chmod 0750 /var/lib/warden 2>/dev/null || true
-# GAM's credential stays readable only by the warden user.
+# GAM's credential stays readable only by the warden user. gam-setup.sh keeps it in the warden
+# user's home (/var/lib/warden/.gam), not beside the binary in /opt/gam7.
 chmod 0700 /opt/gam7 2>/dev/null || true
-chmod 0600 /opt/gam7/oauth2service.json 2>/dev/null || true
+chmod 0700 /var/lib/warden/.gam 2>/dev/null || true
+chmod 0600 /var/lib/warden/.gam/*.json /var/lib/warden/.gam/oauth2.txt 2>/dev/null || true
 
 cat <<EOF
 

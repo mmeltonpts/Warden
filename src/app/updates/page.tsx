@@ -43,7 +43,9 @@ export default async function UpdatesPage() {
   // the documented VM and Docker installs and pin the exact tag so an upgrade is reproducible.
   const tag = status?.latestTag ?? `v${latest ?? ''}`;
   const vmCmds = `cd /path/to/warden            # your Warden checkout\ngit fetch --tags\ngit checkout ${tag}\nsudo ./deploy/install.sh      # idempotent: migrates and restarts`;
-  const dockerCmds = `cd /path/to/warden\ngit fetch --tags && git checkout ${tag}\ndocker compose pull && docker compose up -d`;
+  // The image comes from WARDEN_TAG in the compose .env, not from the checkout: a pinned tag
+  // would make `pull` fetch the old release again.
+  const dockerCmds = `cd /path/to/warden\ngit fetch --tags && git checkout ${tag}\n# if .env pins WARDEN_TAG, set it to ${latest ?? ''} first\ndocker compose pull && docker compose up -d`;
 
   return (
     <div className="max-w-3xl space-y-5">

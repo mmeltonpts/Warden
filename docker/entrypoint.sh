@@ -51,7 +51,7 @@ case "$cmd" in
   │      ${OUT}                                         │
   │                                                           │
   │  It expires in 72 hours. A new code is issued on restart, │
-  │  or: docker compose exec warden setup-token               │
+  │  or: docker compose run --rm warden setup-token           │
   └───────────────────────────────────────────────────────────┘
 
 EOF

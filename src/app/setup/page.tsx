@@ -216,7 +216,10 @@ async function saveSection(formData: FormData, then: 'next' | 'test') {
   if (!SECTIONS.includes(section)) redirect(href('Welcome'));
   const patch = patchFromForm(section, formData);
   // A GAM path or AI program the spawn guard would refuse is not saved (see programSettingsProblem).
-  if (programSettingsProblem(patch)) redirect(href(section, '&error=program'));
+  // Say which one: the two have different rules, and the AI one is refused on the Claude step.
+  if (programSettingsProblem(patch)) {
+    redirect(href(section, programSettingsProblem({ gamPath: patch.gamPath }) ? '&error=program' : '&error=aiprogram'));
+  }
   const stored = (await getSettings(prisma)).domains;
   if (domainSettingsProblem(patch, stored)) redirect(href(section, '&error=domain'));
   // Internal-sender protection keys on the staff domain, so once set it moves only when the host
@@ -459,9 +462,17 @@ export default async function SetupPage({
             )}
             {error === 'program' && (
               <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
-                Not saved. The GAM path (or AI program) is not one Warden will run: it must be an
-                absolute path to a program named gam inside /opt, /usr/bin, /usr/local/bin or
-                /usr/local/lib, e.g. /opt/gam7/gam. Nothing on this step was changed.
+                Not saved. The GAM path is not one Warden will run: it must be an absolute path to
+                a program named gam inside /opt, /usr/bin, /usr/local/bin or /usr/local/lib, e.g.
+                /opt/gam7/gam. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'aiprogram' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. The AI program is not one Warden will run: it must be a bare claude or
+                codex, or an absolute path to one inside /usr/bin, /usr/local/bin, /usr/local/lib,
+                /opt, /app/node_modules/.bin or /var/lib/warden/.local/bin. Nothing on this step
+                was changed.
               </div>
             )}
 

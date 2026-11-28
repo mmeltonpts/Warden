@@ -7,7 +7,10 @@
 # Then open the console and follow the setup wizard. GAM:
 #   docker compose run --rm warden gam-setup
 #
-# Upgrade:  docker compose pull && docker compose up -d
+# Upgrade:  git pull && docker compose pull && docker compose up -d
+#   (this file and docker/Caddyfile come from the checkout, not the image)
+# Other helpers go through `run --rm`, not `exec` (exec skips the entrypoint):
+#   docker compose run --rm warden setup-token | seed-admin <email> | claude
 
 name: warden
 

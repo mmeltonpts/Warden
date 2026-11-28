@@ -8,11 +8,14 @@
  */
 export const IN_DOCKER = process.env.WARDEN_RUNTIME === 'docker';
 
+// Docker helpers go through `docker compose run`, never `exec`: `exec` bypasses the image's
+// entrypoint (docker/entrypoint.sh), so `exec warden setup-token` finds no such program, and
+// `exec warden claude` runs the CLI as root and leaves its login files unreadable by warden.
 export const HOST_CMD = IN_DOCKER
   ? {
       gamSetup: 'docker compose run --rm warden gam-setup',
-      setupToken: 'docker compose exec warden setup-token',
-      claudeLogin: 'docker compose exec -it warden claude\n# then type /login and follow the link',
+      setupToken: 'docker compose run --rm warden setup-token',
+      claudeLogin: 'docker compose run --rm warden claude\n# then type /login and follow the link',
       enableSweeps:
         '# In the .env file next to docker-compose.yml, set:\nWARDEN_ALLOW_DESTRUCTIVE=1\n# then recreate the containers:\ndocker compose up -d',
       gateWhere:

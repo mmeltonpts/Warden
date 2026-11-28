@@ -15,7 +15,7 @@
 #
 # npm lifecycle scripts execute arbitrary code. So in practice this grants:
 #       warden-agent  ->  code execution as `warden`
-# and `warden` must be able to read /opt/gam7/oauth2service.json, because that
+# and `warden` must be able to read /var/lib/warden/.gam/oauth2service.json, because that
 # is the credential the application exists to use.
 #
 # Therefore: the earlier "denied: GAM credential" entry is no longer a real

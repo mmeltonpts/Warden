@@ -37,61 +37,124 @@ turns it on.
 
 ---
 
-## What you need
+## Requirements
 
-| | |
-|---|---|
-| A dedicated VM | Ubuntu 24.04 LTS, reachable from your **intranet only**, never the internet. Sizes below. |
-| Google Workspace | A **super admin** account, used once during setup. |
-| A phish-report mailbox | For example `phishing@your-district.org`, the address your Phish Alert Button forwards to. |
-| Outbound mail | Google's SMTP relay, set up in the wizard. No password is needed. |
-| Optional | KnowBe4 API tokens, a CrowdStrike API client, an abuse.ch key, a Claude subscription. |
+Warden runs as **one console per district** on a **dedicated host** that only your intranet
+can reach. Setup creates a GAM service-account key on that host. The key can read and trash
+mail in **every mailbox in your domain**, so it must never live anywhere else.
 
-### Server size
+### Host
 
-| | Minimum | Recommended |
+| | VM or LXC (`deploy/install.sh`) | Docker (`docker compose`) |
 |---|---|---|
-| vCPU | 2 | 4 |
-| RAM | 4 GB | 8 GB |
-| Disk | 30 GB | 60 GB |
-| OS | Ubuntu 24.04 LTS | Ubuntu 24.04 LTS |
+| OS | **Ubuntu 24.04 LTS** (tested). Ubuntu 26.04 and other Ubuntu or Debian releases install with a warning; any other distribution is refused. Needs root, apt and systemd. | Any Linux host with Docker Engine and the compose plugin. `docker/init.sh` also needs `openssl` on the host. |
+| CPU | x86_64 or arm64. GAM setup refuses anything else. | The published image (`ghcr.io/mmeltonpts/warden`) is linux/amd64 only. On arm64, build the image from the Dockerfile yourself; it fetches the arm64 GAM. |
+| Proxmox VE | `deploy/proxmox-install.sh` creates an unprivileged Ubuntu 24.04 LXC with nesting on and runs the installer inside it, without ufw. Defaults: 4 cores, 8 GB RAM, 512 MB swap, 60 GB disk. | — |
 
-Normal running is light. On a district with about 1,400 staff and 6,300 student mailboxes,
-the console, scheduler and GAM together use under 2 GB of RAM. The peaks are:
+### Size
 
-- **Installs and upgrades.** Building the console (`npm run build`) needs about 2 GB on its
-  own. On a 4 GB machine, upgrade outside an incident.
-- **Large scans.** A sweep or hunt walks every mailbox in the domain. More CPU makes it no
-  faster, because Google's API is the bottleneck. More RAM lets it run while the console
-  stays responsive.
-- **Disk growth.** The database (sign-in history, reports, alerts) and the job logs grow
-  steadily. The recommended 60 GB covers years at that district size. Add more if you keep
-  long sign-in history for a very large tenant.
+| | Minimum | Recommended | Reference install (measured) |
+|---|---|---|---|
+| vCPU | 2 | 4 | 8 provisioned. Google's API is the limit on scan speed, not the CPU. |
+| RAM | 4 GB | 8 GB | 64 GB provisioned, about 1.3 GB in use (the console about 320 MB). Swap unused. |
+| Disk | 30 GB | 60 GB | 19 GB used on the whole OS disk. |
 
-For districts over about 20,000 mailboxes, start at 4 vCPU and 16 GB.
+The reference install serves one district with about 1,360 staff and 6,300 student mailboxes.
 
-Why a dedicated host: the GAM service-account key that Warden uses can read and trash mail in
-**every mailbox in your domain**. The installer creates that key on the host itself, and it
-should never live anywhere else.
+- **Builds.** On a VM, every install and upgrade runs `npm run build`, which needs about 2 GB
+  of RAM on its own. On a 4 GB host, upgrade outside an incident. The Docker image comes
+  prebuilt.
+- **App on disk.** `node_modules` (661 MB) and the built console in `.next` (454 MB) take
+  about 1.1 GB together.
+- **Database growth.** The reference database is 211 MB after about 2.5 months; sign-in
+  history is 148 MB of that. Retention is off by default, so everything is kept. To cap
+  growth, set a sign-in history period under **Settings → Data retention**, no shorter than
+  the baseline learning window (45 days by default).
+- **Job logs.** GAM output in `/var/lib/warden/joblogs` is kept. Warden does not prune it.
+- For more than about 20,000 mailboxes, start at 4 vCPU and 16 GB.
 
-### Before you start — the Google side
+### Software
 
-Warden drives Google Workspace through GAM, so a few things must be true in your tenant. The
-GAM setup step (`deploy/gam-setup.sh`) handles the project and API enabling for you, but it
+| Component | Version | How it is installed | Reference install |
+|---|---|---|---|
+| Node.js | 22 | The installer adds NodeSource 22 if Node is missing or older. The image uses `node:22-bookworm-slim`. | 22.23 |
+| PostgreSQL | 16 | VM: the distro's `postgresql` package (16 on Ubuntu 24.04), not pinned. Docker: `postgres:16-alpine`. | 16.15 |
+| GAM7 | 7.48.14 (pinned) | Downloaded from the GAM-team GitHub release (glibc 2.35 build) to `/opt/gam7`. Set `GAM_VERSION` to change the version, and `GAM_SHA256_x86_64` or `GAM_SHA256_arm64` to check the download. The GAM path setting must name a program called `gam` under `/opt`, `/usr/bin`, `/usr/local/bin` or `/usr/local/lib`. | 7.48.11, installed before the pin. Re-running `gam-setup.sh` offers the update (default No). |
+| Reverse proxy | nginx / Caddy 2 | VM: nginx from apt. Docker: `caddy:2-alpine`. | nginx 1.24 |
+| Claude Code CLI | optional, not pinned | `npm install -g @anthropic-ai/claude-code`. The installer asks first (default No); the Docker image includes it. Warden runs it with fixed flags, last checked against Claude Code 2.1.283. | installed |
+| OpenAI Codex CLI | optional | Not installed by Warden and not in the Docker image. It must be `codex` on the service's PATH or in an allowed install directory. | — |
+
+### Google Workspace
+
+GAM setup (`deploy/gam-setup.sh`) creates the project and enables the APIs for you, but it
 cannot override an organisation policy, so check these first:
 
-- **A super admin account** you can sign in with once, during setup.
-- **Creating a Google Cloud project is allowed.** GAM creates a project and enables the APIs
-  Warden needs (Admin SDK — Directory and Reports, Alert Center, Gmail). If your org blocks
-  project creation, have a GCP org admin allow it or pre-create a project and point GAM at it.
-- **Domain-wide delegation is permitted.** Setup authorises the service account for Gmail in
-  every mailbox; an org policy that forbids DWD will block the last step.
-- **Outbound HTTPS from the VM to Google.** The host needs egress on 443 to
-  `*.googleapis.com` and `accounts.google.com`. It needs no inbound internet access and must
-  not have any.
-- **API access controls, if you use them.** If your tenant restricts third-party/app API
-  access (Security → API controls), allow the service account's client ID for the scopes the
-  delegation step lists.
+- **A super admin account**, signed in from a browser on any computer during GAM setup. A super
+  admin also sets up the SMTP relay rule.
+- **Permission to create a Google Cloud project.** `gam create project` creates the project
+  and the service account, and enables the APIs Warden uses: Admin SDK (Directory and
+  Reports), Alert Center and Gmail. If your organisation blocks project creation, have a GCP
+  org admin allow it or pre-create a project and point GAM at it.
+- **Admin authorisation** (`gam oauth create`). Accept GAM's default scopes, and check that
+  **Alert Center**, **Directory (users)** and **Reports** are selected. Warden uses them for
+  the sign-in, token and Gmail-log reports, Alert Center alerts, user lookups, and account
+  actions (sign out, revoke app passwords and OAuth tokens, password reset, suspend).
+- **Domain-wide delegation must be permitted.** Warden has no scope list of its own: setup
+  runs `gam user <mailbox> check serviceaccount` and passes only when nothing reports FAIL.
+  When a scope is missing, GAM prints a link that pre-fills the client ID and GAM's full
+  default service-account scope set, which is broader than what Warden uses. Warden uses
+  delegation only for Gmail: searching and reading messages, moving them to Trash and
+  labelling them, and reading filters, forwarding and delegates (and removing them when a
+  responder acts on an account).
+- **API controls.** If your tenant restricts third-party API access (Security → API
+  controls), trust the service account's client ID for the scopes the delegation step lists.
+- **Mailboxes.** A phish-report mailbox or group, for example `phishing@your-district.org`.
+  Verify sign-ins, if you turn it on, also needs a mailbox for replies. GAM reads both, so no
+  mailbox password is needed.
+- **SMTP relay**, for email notifications. In the Admin console, go to Apps → Google Workspace
+  → Gmail → Routing → **SMTP relay service** and set *Only addresses in my domains*, *Only
+  accept mail from the specified IP addresses* (this host's public egress IP) and *Require TLS
+  encryption*.
+- **Edition.** Warden does not check your Workspace edition, and the setup test covers only
+  GAM, admin access and delegation. Alerts (`gam print alerts`) and Quarantine (`gam report
+  gmail`) depend on Google returning that data for your tenant, so check both pages after the
+  first scheduled run.
+
+### Network
+
+The host must be reachable from your intranet only. It needs **no inbound access from the
+internet** and must not have any.
+
+**Inbound**
+
+| Port | Install | Notes |
+|---|---|---|
+| 8443/tcp (the installer asks) | VM | nginx, on IPv4 and IPv6. Only the allowed networks get through. The default is `10.0.0.0/8 172.16.0.0/12 192.168.0.0/16`; narrow it to your staff and IT VLANs. |
+| `WARDEN_PORT` (default 8443) | Docker | Caddy. The only published port, with the same allow list. |
+| 22/tcp | VM | SSH from the networks you list, when the installer configures ufw. |
+| 3006/tcp | both | The console process. **Never expose it.** On a VM it binds to 127.0.0.1 and ufw denies it. On Docker it is on the compose network only and not published. |
+| 5432/tcp | both | PostgreSQL. Local or compose network only. |
+
+**Outbound.** The installer's ufw rules allow all outgoing traffic. If you filter outbound
+traffic, allow:
+
+| Destination | Port | When |
+|---|---|---|
+| Ubuntu apt mirrors, `deb.nodesource.com`, `registry.npmjs.org`, `binaries.prisma.sh`, `github.com` (`git clone`, and the GAM download, which redirects to GitHub's download host) | 80/443 | VM install and upgrade. Docker needs `github.com` for the checkout and pulls images from `ghcr.io` and Docker Hub. The Proxmox one-liner fetches from `raw.githubusercontent.com` on the PVE host. |
+| `*.googleapis.com`, `accounts.google.com` | 443 | Always (GAM). |
+| `rdap.org`, `rdap.arin.net`, `rdap.db.ripe.net`, and whichever regional registry `rdap.org` redirects to | 443 | **Always.** The sign-in risk scan looks up who owns each new network, and so do sign-in verification and student notices when they are on. *Settings → Alerts → Look up who owns each sign-in IP* turns off only the lookups for Alert Center alerts. If RDAP is blocked, scoring falls back to a list of network numbers (ASNs), which cannot tell a consumer VPN from an attacker's proxy. |
+| `smtp-relay.gmail.com` | 587 (STARTTLS) | When *Settings → Notifications → Email notifications* is on (off by default). |
+| Optional integrations | 443 | See below. Each is off until you turn it on. |
+
+### Optional integrations
+
+| Integration | Turn on in Settings | Outbound hosts | Credential and permissions |
+|---|---|---|---|
+| Update check | Updates → *Check GitHub for new Warden releases* | `api.github.com` | None. The check is unauthenticated. |
+| Threat feeds | Threat feeds → *Pull public threat feeds*, then each feed | `urlhaus.abuse.ch`, `threatfox-api.abuse.ch`, `openphish.com` | URLhaus and ThreatFox need a free abuse.ch Auth-Key from auth.abuse.ch. OpenPhish needs none. |
+| CrowdStrike Falcon | CrowdStrike → *Pull Falcon detections* | Your Falcon cloud's API host only: `api.crowdstrike.com`, `api.us-2.crowdstrike.com`, `api.eu-1.crowdstrike.com`, `api.laggar.gcw.crowdstrike.com` or `api.us-gov-2.crowdstrike.mil` | An API client with **Alerts: Read** and **Hosts: Read**. **Assets: Read** (Falcon Discover) is optional and adds the remote-access tool inventory. **Never grant Real Time Response.** A key works only against its own cloud. |
+| KnowBe4 | KnowBe4 → *KnowBe4 integration*, and optionally *Push user events to KnowBe4* | `<region>.api.knowbe4.com` (us, eu, ca, uk or de) and `api.events.knowbe4.com` | A Reporting API token, used read-only. Pushing events also needs a User Events API key, and the four `Warden: …` event types must exist in KSAT (the wizard's test lists any that are missing). |
+| AI triage and Assistant | Claude → *AI triage & assistant enabled*, then the *AI engine* | The CLI's own vendor: Anthropic for `claude`, OpenAI for `codex` | Nothing is stored in Settings. **Claude:** sign in once with `sudo -u warden -H claude`, then `/login` (Docker: `docker compose run --rm warden claude`). **Codex:** `sudo -u warden -H codex login`, or set `OPENAI_API_KEY` in the service environment. |
 
 ---
 
@@ -173,14 +236,23 @@ The setup wizard is the same. Two things differ from a VM install:
   `docker-compose.yml`, then run `docker compose up -d`. That file is on the Docker host,
   where nothing inside the container can write to it. The [sweep limits](#sweep-limits) go in
   the same file.
-- **Upgrading:** run `docker compose pull && docker compose up -d`. To stay on one release,
-  set `WARDEN_TAG` in `.env` (for example `0.1.0`).
+- **Upgrading:** run `git pull && docker compose pull && docker compose up -d`. The
+  `git pull` matters: `docker-compose.yml` and `docker/Caddyfile` come from your checkout,
+  not from the image. To stay on one release, set `WARDEN_TAG` in `.env` (for example
+  `0.1.0`), and change it to upgrade.
+
+Host-side helpers run through `docker compose run --rm warden <command>`, never `docker
+compose exec`: `exec` skips the image's entrypoint, so it cannot find `setup-token`, and it
+would run `claude` as root. The helpers are `gam-setup`, `setup-token`, `seed-admin
+you@your-district.org` and `claude` (sign the AI CLI in: run it, then type `/login`).
 
 Caddy enforces the allow list using the client's real IP, which Docker preserves on a
-normal Linux host. If every request in `docker compose logs caddy` comes from one internal
-Docker address, your Docker setup is translating addresses, and the allow list cannot tell
-clients apart. In that case, rely on the host firewall instead. The login throttle keys on the
-same address, so only Caddy may reach the console's port 3006 — do not publish it.
+normal Linux host. Check it once you have signed in: the `login` rows on the **Audit** page
+read `from <address>`. If they show a Docker bridge gateway (`172.x.x.1`) instead of your own
+address, Docker is relaying connections: every client then shares one sign-in throttle and the
+allow list cannot tell them apart. `docker/Caddyfile` explains the fixes. Leave
+`172.16.0.0/12` out of the allowed networks unless your LAN uses it. The login throttle keys on
+the same address, so only Caddy may reach the console's port 3006 — do not publish it.
 
 ### Or: create the VM for you on Proxmox VE
 
@@ -272,8 +344,9 @@ unset to get the defaults:
 A sweep acts only in the mailboxes its scope found (all of them except mailboxes whose only
 matches are from internal senders). A copy that arrives elsewhere afterwards is reported by the
 automatic verify; scope again to pick it up. On a VM, add the line to the drop-in
-above (`Environment=WARDEN_SWEEP_MAX_MAILBOXES=800`) and restart; new installs include them,
-commented out. On Docker, put them in the `.env` and run `docker compose up -d`.
+above (`Environment=WARDEN_SWEEP_MAX_MAILBOXES=800`), then run `sudo systemctl daemon-reload &&
+sudo systemctl restart warden-web`; new installs include them, commented out. On Docker, put
+them in the `.env` and run `docker compose up -d`.
 
 ### Add your team
 
@@ -313,42 +386,63 @@ Versions below 1.0 are marked pre-release.
   also built to be operated and extended with VS Code + Claude Code; see
   [Running and extending Warden with Claude Code](docs/CLAUDE-CODE.md).
 - **Checking for updates:** the **Updates** page shows when a newer Warden has shipped and the
-  changelog *before* you upgrade. It is opt-in (Settings → Updates) — Warden makes no outbound
-  calls you have not turned on, and it never updates itself.
+  changelog *before* you upgrade. It is opt-in (Settings → Updates), and it never updates
+  itself. [Network](#network) lists every outbound call Warden makes.
 - **Upgrade:** `cd Warden && git pull && sudo ./deploy/install.sh`. Your answers, secrets,
   data and settings are kept. Migrations are forward-only, so **snapshot first** outside an
   incident: `sudo -u postgres pg_dump warden > warden-preupgrade.sql` (and a VM snapshot if you
   have one). To roll back, restore that dump and `git checkout` the previous tag.
-- **Upgrading to 0.1.24:** existing accounts are not asked to change their password. To make
-  everyone who still has an admin-issued password choose their own at next sign-in:
+- **Upgrading to 0.1.24:** Warden now runs GAM and the AI CLI only from an install directory.
+  The GAM binary path must be an absolute path to `gam` inside `/opt`, `/usr/bin`,
+  `/usr/local/bin` or `/usr/local/lib` (both installers use `/opt/gam7/gam`); a GAM anywhere
+  else, such as under a home directory, is refused by every job until you move it and enter the
+  new path. The path is masked in Settings; on a VM,
+  `sudo -u warden -H bash -c "cd /opt/warden && npx tsx scripts/gam-check.ts"` prints it. After
+  upgrading, open the setup wizard (`/setup`, linked from Settings) at **Google Workspace** and
+  press *Save & test GAM*: a refused path fails as "Refusing to run GAM".
+  The same rule covers a custom **Settings → Claude → CLI program** (allowed: a bare `claude` /
+  `codex`, or one inside those directories, `/app/node_modules/.bin` or
+  `/var/lib/warden/.local/bin`).
+  Existing accounts are not asked to change their password. To make everyone who still has an
+  admin-issued password choose their own at next sign-in:
   `sudo -u postgres psql warden -c 'UPDATE "WardenUser" SET "mustChangePassword" = true WHERE "passwordChangedAt" IS NULL;'`
-  (it catches the first admin once too, which is harmless). Sessions idle for more than 12 hours
+  (on Docker: `docker compose exec db psql -U warden warden -c '…'` with the same statement).
+  It catches the first admin once too, which is harmless. Sessions idle for more than 12 hours
   are signed out once by the upgrade.
 - **Change the port, networks or certificate:** re-run the installer; it offers your current
   answers as defaults. For TLS alone:
   - `sudo ./deploy/setup-tls.sh selfsigned [name]`
   - `sudo ./deploy/setup-tls.sh custom fullchain.pem privkey.pem`
 - **Logs:** `journalctl -u warden-web -f`. The scheduler is `journalctl -u warden-loginscan`.
+  On Docker: `docker compose logs -f warden scheduler`.
 - **Lost the setup code** (before the first account exists):
   `sudo -u warden -H bash -c "cd /opt/warden && npx tsx scripts/setup-token.ts"`
+  (Docker: `docker compose run --rm warden setup-token`)
 - **Every admin locked out:**
   `sudo -u warden -H bash -c "cd /opt/warden && npx tsx scripts/seed-admin.ts you@your-district.org"`
+  (Docker: `docker compose run --rm warden seed-admin you@your-district.org`). Use an address
+  that has no Warden account yet: an existing account is left unchanged. The new admin's
+  password works for one sign-in; then reset the locked-out accounts from **Users**.
 - **Back up / restore / rebuild:** see [Backup and recovery](#backup-and-recovery) below.
 
 ## Backup and recovery
 
 Three things make a Warden host, and a backup needs all three:
 
-1. **`/opt/warden/.env`** — holds `WARDEN_MASTER_KEY`. Every credential in the database is
+1. **`/opt/warden/.env`** (on Docker, the `.env` next to `docker-compose.yml`) — holds
+   `WARDEN_MASTER_KEY`. Every credential in the database is
    encrypted with it; lose it and each one (GAM path, KnowBe4, CrowdStrike, SMTP) must be
    re-entered by hand. Back it up somewhere separate from the database.
 2. **The database** — sign-in history, reports, alerts, audit log, settings.
-   `sudo -u postgres pg_dump warden > warden.sql`.
+   `sudo -u postgres pg_dump warden > warden.sql` (Docker:
+   `docker compose exec -T db pg_dump -U warden warden > warden.sql`).
 3. **The GAM credentials** — `/var/lib/warden/.gam` (service-account key, oauth). On a VM the
    installer can recreate these by re-running `deploy/gam-setup.sh`; backing them up saves that
    round trip. In **Docker** they live in the `warden-data` volume, which is **not** in the
-   `pg_dump` — back the volume up separately (`docker run --rm -v warden-data:/d -v "$PWD":/b
-   alpine tar czf /b/warden-data.tgz -C /d .`).
+   `pg_dump` — back the volume up separately. Compose names it `warden_warden-data` (the
+   project name comes first; `docker volume ls` shows it), and a `-v` with any other name
+   creates a new, empty volume and backs up nothing:
+   `docker run --rm -v warden_warden-data:/d -v "$PWD":/b alpine tar czf /b/warden-data.tgz -C /d .`
 
 A scheduled backup is a cron line writing (1) and (2) to off-host storage nightly; rotate it.
 
@@ -370,13 +464,14 @@ you would a domain admin password.
 
 ## Security model, briefly
 
-- **Network:** intranet only. nginx only accepts the networks you list, and the app itself
-  listens on loopback.
+- **Network:** intranet only. nginx (Caddy on Docker) only accepts the networks you list, and
+  the app itself listens on loopback (on Docker, on the compose network, with no published port).
 - **Configuration:**
   - `.env` holds three bootstrap secrets and nothing else: `DATABASE_URL`, `SESSION_SECRET`
     and `WARDEN_MASTER_KEY`.
   - All other configuration is in the database. Secrets are encrypted with AES-256-GCM.
-- **Mail deletion:** gated by a root-owned systemd drop-in, never by a console setting.
+- **Mail deletion:** gated by a root-owned systemd drop-in (on Docker, the `.env` on the Docker
+  host), never by a console setting.
 - **Sweep guard rails:**
   - Mail is trashed, never deleted, so it can be recovered and kept as evidence.
   - Every sweep is followed by an automatic verify.

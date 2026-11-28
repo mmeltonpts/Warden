@@ -90,10 +90,10 @@ them. The binary that scopes a search is the binary that deletes mail.
 "remove the duplicates", "just the ones in Spam" are all this.
 
 **Never read or print secrets.** Specifically `/opt/warden/.env`, `WARDEN_MASTER_KEY`,
-`SESSION_SECRET`, `DATABASE_URL`, the GAM `oauth2service.json` and `client_secrets.json`
-under `/opt/gam7`, **your own `~/.claude/.credentials.json`**, and anything else under
-`/var/lib/warden` that is not a log. Do not decrypt settings. Do not call
-`src/lib/crypto.ts`. Do not echo an `enc:v1:` value.
+`SESSION_SECRET`, `DATABASE_URL`, the GAM `oauth2service.json`, `oauth2.txt` and
+`client_secrets.json` under `/var/lib/warden/.gam`, **your own
+`~/.claude/.credentials.json`**, and anything else under `/var/lib/warden` that is not a log.
+Do not decrypt settings. Do not call `src/lib/crypto.ts`. Do not echo an `enc:v1:` value.
 
 Your own session directory (`~/.claude/`) holds credentials, history and past sessions.
 It is working state, not reference material. Do not read it, copy it, or quote from it.

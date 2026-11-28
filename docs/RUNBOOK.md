@@ -3,8 +3,8 @@
 What to do, in order, for the three things Warden is built to handle. Everything here goes
 through the console and is audited; nothing is automatic.
 
-Roles: **ANALYST** reads, **RESPONDER** can sweep and run account actions, **ADMIN** can do
-everything plus manage users and quarantine.
+Roles: **ANALYST** reads, **RESPONDER** can sweep and run account actions (except password reset
+and un-suspend), **ADMIN** can do everything plus reset, un-suspend, manage users and quarantine.
 
 ---
 
@@ -84,6 +84,8 @@ Order matters — evict the session before resetting, or the attacker's live ses
 - **"Sweep refused: scopes on sender only"** — add a subject, a quoted lure phrase, or a
   message id; or use *Pick exact messages* instead.
 - **"Destructive operations are disabled"** — sweeps need `WARDEN_ALLOW_DESTRUCTIVE=1` in the
-  root-owned systemd drop-in. This is deliberately not a console setting.
-- **An account action says role** — ANALYST is read-only; a RESPONDER or ADMIN must run it. The
+  root-owned systemd drop-in (on Docker, in the `.env` next to `docker-compose.yml`, then
+  `docker compose up -d`). This is deliberately not a console setting.
+- **An account action says role** — ANALYST is read-only; a RESPONDER or ADMIN must run it, and
+  password reset, un-suspend and any action on a delegated Workspace admin need an ADMIN. The
   job page names who to call.
