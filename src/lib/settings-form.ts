@@ -121,6 +121,8 @@ export function isRequired(f: Field): boolean {
 export function patchFromForm(section: string, formData: FormData): Record<string, unknown> {
   const next: Record<string, unknown> = {};
   for (const f of fieldsIn(section)) {
+    // File uploads are read asynchronously by applyImageFields, not from the string form map.
+    if (f.type === 'image') continue;
     const raw = formData.get(f.key);
     if (f.type === 'boolean') {
       plant(next, f.key, raw === 'on');
@@ -155,6 +157,43 @@ export function patchFromForm(section: string, formData: FormData): Record<strin
     plant(next, f.key, str);
   }
   return next;
+}
+
+/**
+ * Resolve any `image` fields in a section into the patch, reading the uploaded file from the
+ * FormData and storing it as a data: URI. Kept separate from patchFromForm because reading a
+ * file is async. A ticked `<key>__remove` clears the stored image; an empty file input leaves
+ * the existing one untouched (so saving the section again does not wipe the logo). Throws a
+ * readable Error on an oversized or unsupported upload, for the caller to surface.
+ */
+const IMAGE_MAX_BYTES = 256 * 1024;
+const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
+
+export async function applyImageFields(
+  section: string,
+  formData: FormData,
+  patch: Record<string, unknown>
+): Promise<void> {
+  for (const f of fieldsIn(section)) {
+    if (f.type !== 'image') continue;
+    if (formData.get(`${f.key}__remove`) === 'on') {
+      plant(patch, f.key, '');
+      continue;
+    }
+    const file = formData.get(f.key);
+    if (!file || typeof file !== 'object' || !('arrayBuffer' in file)) continue;
+    const blob = file as File;
+    if (blob.size === 0) continue; // nothing chosen — keep whatever is stored
+    if (blob.size > IMAGE_MAX_BYTES) {
+      throw new Error(`Image is ${Math.round(blob.size / 1024)} KB; the limit is ${IMAGE_MAX_BYTES / 1024} KB. Use a smaller PNG.`);
+    }
+    const type = blob.type || 'image/png';
+    if (!IMAGE_TYPE.test(type)) {
+      throw new Error(`Unsupported image type "${type}". Use PNG, JPEG, GIF or WebP.`);
+    }
+    const b64 = Buffer.from(await blob.arrayBuffer()).toString('base64');
+    plant(patch, f.key, `data:${type};base64,${b64}`);
+  }
 }
 
 /** Required fields in a section that are still blank in the given settings. */

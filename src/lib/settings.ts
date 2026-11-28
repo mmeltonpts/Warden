@@ -15,7 +15,7 @@ import type { PrismaClient } from '@prisma/client';
 import { DEFAULT_PROTECTED_SUBJECTS, type GamSettings } from './gam';
 import { encryptFields, decryptFields, maskFields } from './crypto';
 import { KB4_DEFAULTS, type Kb4Settings } from './knowbe4';
-import { MAIL_DEFAULTS, type MailSettings } from './mailer';
+import { MAIL_DEFAULTS, type MailSettings, setBrand } from './mailer';
 import { DEFAULT_WATCH } from './remote-tools';
 
 export interface WardenSettings extends GamSettings {
@@ -23,6 +23,23 @@ export interface WardenSettings extends GamSettings {
   consoleUrl: string;
   theme: string;
   timezone: string;
+  /**
+   * Branding, so a district running its own Warden can make the console and every
+   * notification read as theirs rather than as "Warden". All UI-settable; nothing here is
+   * hardcoded. `productName` names the tool in its own operator notifications and chrome;
+   * `orgName` is the district/organisation; `senderName` is the name staff see on the
+   * sign-in verification mail (its `{sender}` placeholder and default signature).
+   */
+  branding: {
+    productName: string;
+    tagline: string;
+    orgName: string;
+    senderName: string;
+    /** Optional logo as a data: URI (PNG/JPEG/GIF/WebP). Embedded as an inline CID image in
+     *  the HTML notifications — not a hosted URL, which mail clients block and which leaks a
+     *  tracking pixel. Blank means the text wordmark is used. */
+    logo: string;
+  };
   reports: { addresses: string; lookbackDays: number; autoIncident: boolean };
   schedule: {
     alertsMinutes: number;
@@ -43,6 +60,8 @@ export interface WardenSettings extends GamSettings {
     forwardWatchMinutes: number;
     exfilWatchMinutes: number;
     retentionMinutes: number;
+    updateCheckMinutes: number;
+    flagScanMinutes: number;
   };
   retention: {
     loginEventDays: number;
@@ -64,6 +83,12 @@ export interface WardenSettings extends GamSettings {
   quarantine: {
     notify: boolean;
   };
+  sweep: {
+    notifyUsers: boolean;
+    helpdesk: string;
+    notifySubject: string;
+    notifyBody: string;
+  };
   signinVerify: {
     enabled: boolean;
     replyMailbox: string;
@@ -74,6 +99,29 @@ export interface WardenSettings extends GamSettings {
     helpdesk: string;
     subject: string;
     body: string;
+    /** When a verification resolves, scan the account for takeover persistence (forwarding,
+     *  delegates, mail-capable OAuth grants) to back the verdict with receipts. */
+    scanAccount: boolean;
+    /** Email the team an all-clear (with the scan receipts) when a verification resolves clean. */
+    notifyOnClear: boolean;
+    /** Email the team a needs-review when a verification cannot be confirmed either way. */
+    notifyOnReview: boolean;
+  };
+  /**
+   * Proactive account scan of newly-flagged sign-ins. The verification flow only scans the
+   * narrow slice it emails (staff, VPN/foreign, above threshold, outside cooldown); this scans
+   * every NEW flag so a flagged account arrives in /risk already checked for forwarding,
+   * delegates and mail-capable OAuth grants — instead of a responder running the account check
+   * by hand on each one.
+   */
+  flagScan: {
+    enabled: boolean;
+    minScore: number;     // 0 = use riskFlagThreshold
+    maxPerRun: number;    // cap on GAM load per run
+    scanStudents: boolean;
+    notify: boolean;
+    /** Close a NEW flag as BENIGN once its auto-scan is clean and no verification is pending. */
+    autoCloseClean: boolean;
   };
   studentVpn: {
     enabled: boolean;
@@ -127,6 +175,11 @@ export interface WardenSettings extends GamSettings {
     maxMailboxes: number;
     notify: boolean;
   };
+  updates: {
+    checkEnabled: boolean;
+    repo: string;
+    includePrerelease: boolean;
+  };
   alerts: {
     enabled: boolean;
     types: string;
@@ -143,7 +196,7 @@ export interface WardenSettings extends GamSettings {
   scanStudentSignIns: boolean;
   homeCountries: string;
   riskFlagThreshold: number;
-  ai: { enabled: boolean; command: string[]; timeoutSeconds: number };
+  ai: { enabled: boolean; engine: string; command: string[]; timeoutSeconds: number; assistantAccess: string };
   knowbe4: Kb4Settings;
   mail: MailSettings;
 }
@@ -165,6 +218,15 @@ export const DEFAULTS: WardenSettings = {
   // Blank means render in the host VM's own zone, which on a district box is already local.
   // Set an IANA zone (e.g. America/Chicago) to pin it regardless of the server clock.
   timezone: '',
+  // Defaults reproduce the historic hardcoded strings exactly, so an install that never
+  // touches this section looks and reads exactly as before. A district sets these in the UI.
+  branding: {
+    productName: 'Warden',
+    tagline: 'incident response',
+    orgName: '',
+    senderName: 'District Security',
+    logo: ''
+  },
   reports: {
     // The mailboxes your Phish Alert Button (or staff) forward suspected phish to. Adding
     // phisher.knowbe4.com reconstructs history from staff Sent folders if the PAB was
@@ -214,7 +276,13 @@ export const DEFAULTS: WardenSettings = {
     exfilWatchMinutes: 30,
     // How often the PII retention prune runs. Daily is ample; it does nothing unless a
     // retention period below is set.
-    retentionMinutes: 1440
+    retentionMinutes: 1440,
+    // How often to ask GitHub whether a newer Warden has shipped. Daily is plenty and does
+    // nothing unless the update check below is turned on. 0 disables.
+    updateCheckMinutes: 1440,
+    // How often to auto-scan NEW sign-in risk flags for takeover persistence. Does nothing
+    // unless flagScan.enabled is on.
+    flagScanMinutes: 10
   },
   retention: {
     // PII minimisation. 0 = keep indefinitely (default, so an upgrade never surprise-deletes).
@@ -318,28 +386,57 @@ export const DEFAULTS: WardenSettings = {
     onlyVpnOrForeign: true,
     // Do not re-ask the same person about the same network within this many days.
     cooldownDays: 30,
-    // When to re-check the mailbox after sending, in minutes. The deletion fingerprint shows
-    // up fast, so the early checks matter most.
-    checkMinutes: '2, 10, 30',
+    // When to re-check the mailbox after sending, in minutes. A verification resolves (and its
+    // outcome email is sent) on a decisive reply, or at the last check if nothing was found.
+    // Set a single value like "5" to scan once and close after five minutes.
+    checkMinutes: '5, 15, 30',
     helpdesk: 'the help desk',
     subject: 'Security alert: verify your recent sign-in',
     body: [
       'Hi {name},',
       '',
-      'Your district account was used to sign in at {when} from {where}.',
-      'Our security monitoring flagged it because it did not look like your usual activity.',
+      'This is an automated security check from {org} IT. Our monitoring saw a sign-in to your',
+      'district account that did not match your usual pattern, and we want to confirm it was you.',
+      'You do not need to do anything else to your account right now.',
+      '',
+      'The sign-in we are asking about:',
+      '  When:  {when}',
+      '  Where: {where}',
+      '',
+      '"Where" is our best guess from the network the sign-in came through, not a street address,',
+      'so it can look unfamiliar even when it was you. A VPN, a phone on cellular data, or being',
+      'away from the building will all change it, and the name shown is often the internet company,',
+      'not a place. If this looks like something you did, it is fine.',
       '',
       'Was this you?',
-      '  - If YES, reply to this message with the word YES.',
-      '  - If NO, reply with NO and call {helpdesk} right away — your password may need to be changed.',
+      '  - If YES: reply to this message with the word YES. That is all — nothing changes.',
+      '  - If NO:  reply with NO, then contact {helpdesk} right away so we can secure your account.',
+      '            Your password may need to be changed.',
       '',
-      'Please reply rather than clicking any link. We never ask you to confirm a sign-in by',
-      'following a link.',
+      'How to tell this message is really from us and not a scam:',
+      '  - We will never ask for your password, and never ask you to click a link to confirm a',
+      '    sign-in. This email has no links on purpose.',
+      '  - If you are unsure it is genuine, do not reply — contact {helpdesk} using details you',
+      '    already have, and ask about reference {code}.',
       '',
       'Reply address: {reply}',
       '',
-      '— District Security'
-    ].join('\n')
+      '— {sender}'
+    ].join('\n'),
+    scanAccount: true,
+    notifyOnClear: true,
+    notifyOnReview: true
+  },
+  // Off by default in the product; a district turns it on. Scans NEW sign-in risk flags for
+  // takeover persistence so flagged accounts arrive pre-checked instead of scanned by hand.
+  flagScan: {
+    enabled: false,
+    minScore: 0,
+    maxPerRun: 25,
+    scanStudents: false,
+    notify: true,
+    // Off by default: closing flags without a person is a district decision.
+    autoCloseClean: false
   },
   studentVpn: {
     // Queue student VPN/relay sign-ins for a building administrator to review. Never
@@ -389,10 +486,45 @@ export const DEFAULTS: WardenSettings = {
     // payable is worth knowing about the same hour.
     notify: true
   },
+  sweep: {
+    // Email each person whose mail a sweep moved to Trash, telling them it was removed and why.
+    // OFF by default — turning it on means a 146-mailbox sweep sends 146 emails. The message does
+    // NOT include the phishing subject or any link (that would re-expose the lure in a client that
+    // renders it); it points the person at the labelled message in their Trash and at the help desk.
+    notifyUsers: false,
+    helpdesk: 'the IT help desk',
+    notifySubject: 'Security: a message was removed from your mailbox',
+    notifyBody: [
+      'Hi {name},',
+      '',
+      'Our security team moved {count} to your Trash because it was identified as phishing or a',
+      'scam targeting staff. You do not need to do anything.',
+      '',
+      'The message is labelled "{label}" in your Trash and will be deleted automatically after 30',
+      'days. Please do not move it back to your inbox or click any links in it.',
+      '',
+      'If you think this was a mistake, contact {helpdesk}.',
+      '',
+      '— District Security'
+    ].join('\n')
+  },
   hunt: {
     // A compromised account is hostile for days and is the real person either side of
     // that. Unscoped, a sender indicator matches a colleague's ordinary mail forever.
     senderWindowDays: 5
+  },
+  updates: {
+    // OFF by default. Warden is an intranet tool; this is the one call it makes to the public
+    // internet, so enabling it is a conscious choice. When on, a daily job asks GitHub whether
+    // a newer Warden has shipped and the console offers to show what changed before an admin
+    // upgrades. It NEVER upgrades anything — that is a root action on the host.
+    checkEnabled: false,
+    // Where to look. A fork can point this at the upstream (mmeltonpts/Warden) to track Warden
+    // itself, or at its own repo. "owner/name".
+    repo: 'mmeltonpts/Warden',
+    // Every Warden release so far is a pre-release (the v0.* line), so this must stay on or the
+    // check never finds an update. A 1.0+ district wanting only stable releases can turn it off.
+    includePrerelease: true
   },
   alerts: {
     // Gmail's own 'Report phishing' raises an Alert Center alert and forwards nothing.
@@ -458,8 +590,17 @@ export const DEFAULTS: WardenSettings = {
   riskFlagThreshold: 50,
   ai: {
     enabled: false,
+    // Which agent CLI to run: 'claude' (Anthropic Claude Code) or 'codex' (OpenAI Codex). The
+    // command below is derived from this unless you set a custom one whose program matches.
+    engine: 'claude',
     command: ['claude', '-p', '{prompt}', '--output-format', 'json'],
-    timeoutSeconds: 120
+    timeoutSeconds: 120,
+    // How much the interactive Assistant page may do. off = page hidden; advisory = suggestions
+    // only, no data; read = may read Warden's own data (reports, flags, job results) to answer
+    // grounded questions; investigate = read PLUS may launch a read-only mailbox scan. No level
+    // can mutate mail — a sweep always goes through the dry-run + typed-confirm flow. Report
+    // triage is unaffected by this; it only governs the Assistant page.
+    assistantAccess: 'read'
   },
   knowbe4: KB4_DEFAULTS,
   mail: MAIL_DEFAULTS
@@ -475,6 +616,17 @@ export const FIELDS = [
     help: 'Cosmetic only.' },
   { section: 'General', key: 'timezone', label: 'Display time zone', type: 'text',
     help: 'An IANA time-zone name (e.g. America/Chicago, America/New_York) used to show every timestamp in the console and in notification emails. Stored times are always UTC; this only changes how they are shown. Leave blank to use the server’s own time zone. Takes effect after the next restart.' },
+
+  { section: 'Branding', key: 'branding.productName', label: 'Product name', type: 'text',
+    help: 'What this tool calls itself. Shown in the navigation, the update banner, and as the prefix on the subject and footer of the notifications it emails to your own team (e.g. "Warden: 3 sign-in risk flags"). Defaults to "Warden". This does not change the staff sign-in verification mail — that is signed with the Security sender name below.' },
+  { section: 'Branding', key: 'branding.tagline', label: 'Tagline', type: 'text',
+    help: 'The small line under the product name in the navigation. Defaults to "incident response".' },
+  { section: 'Branding', key: 'branding.orgName', label: 'Organisation name', type: 'text',
+    help: 'Your district or organisation, e.g. "Example Unified School District". Available as {org} in the sign-in verification email, and used there when {org} is referenced but no separate sender name is set.' },
+  { section: 'Branding', key: 'branding.senderName', label: 'Security sender name', type: 'text',
+    help: 'The name staff see as the sender of the sign-in verification email — its {sender} placeholder and the default "— {sender}" signature. Defaults to "District Security". Set it to your district name to make those emails read as yours. The From address itself is the "Send as" field under Notifications.' },
+  { section: 'Branding', key: 'branding.logo', label: 'Logo', type: 'image',
+    help: 'Optional. Shown in the header of the HTML notifications emailed to your team (risk digests, takeover alarms, sweep notices). Embedded inline so it renders without an external fetch — PNG works best; keep it small (max 256 KB). The staff sign-in verification email stays plain text by design and never carries the logo. Leave blank to show the product name as text instead.' },
   { section: 'Google Workspace', key: 'gamPath', label: 'GAM binary path', type: 'text', sensitive: true,
     help: 'Executed for every scope, sweep and scan. Encrypted at rest. Must be an absolute path (e.g. /opt/gam7/gam) and is rejected if it points under a temporary or user-writable location, so a changed setting cannot repoint it at an arbitrary program.' },
   { section: 'Google Workspace', key: 'domains.staff', label: 'Staff domain', type: 'text', required: true,
@@ -503,11 +655,17 @@ export const FIELDS = [
     help: 'Protects responders. Turning this off risks deleting your own warnings.' },
   { section: 'Google Workspace', key: 'protectedSubjects', label: 'Never sweep messages with these subjects', type: 'list',
     help: 'One per line. Excluded from every sweep — these are the warnings your staff and IT send about an attack, and they are the record of who caught it. Add the subject prefix your own phish-report button uses.' },
-  { section: 'Claude', key: 'ai.enabled', label: 'Claude triage enabled', type: 'boolean',
-    help: 'Optional. Degrades to manual when the CLI session expires.' },
+  { section: 'Claude', key: 'ai.enabled', label: 'AI triage & assistant enabled', type: 'boolean',
+    help: 'Optional. Runs the agent CLI chosen below. Degrades to manual when the CLI session expires.' },
+  { section: 'Claude', key: 'ai.engine', label: 'AI engine', type: 'select',
+    options: ['claude', 'codex'],
+    help: 'Which agent CLI Warden runs on the host: claude = Anthropic Claude Code; codex = OpenAI Codex. Picking one sets the right command automatically — you do not need to touch the CLI command field below. Sign in once as the warden user: "sudo -u warden -H claude" then /login, or "sudo -u warden -H codex login" (or set OPENAI_API_KEY in the service environment). No API key is stored in Settings.' },
+  { section: 'Claude', key: 'ai.assistantAccess', label: 'Assistant access level', type: 'select',
+    options: ['off', 'advisory', 'read', 'investigate'],
+    help: 'Controls the interactive Assistant page only (not report triage). off: the page is hidden. advisory: suggestions only — it has no access to data or mailboxes, so it can describe how to check something but cannot answer whether it happened. read: it may read Warden’s own data (reports, risk/forwarding/grant flags, job and sweep/verify results) to answer grounded questions. investigate: read, plus it may launch a read-only mailbox scan to check for new arrivals and report the count. No level can delete or alter mail — a sweep always requires the dry-run and your typed confirmation.' },
   { section: 'Claude', key: 'ai.timeoutSeconds', label: 'Claude timeout (seconds)', type: 'number' },
-  { section: 'Claude', key: 'ai.command', label: 'CLI command', type: 'list',
-    help: 'One argument per line; {prompt} is replaced with the prompt. The first line must be the Claude CLI ("claude") — the flags are configurable but the program is fixed, because this command is executed on the host. The default runs the Claude Code CLI signed in as the warden user (sudo -u warden -H claude, then /login) — no API key is stored here.' },
+  { section: 'Claude', key: 'ai.command', label: 'CLI program (advanced override)', type: 'list',
+    help: 'Leave this alone. Only the FIRST line is used, and only to point at a claude or codex binary outside PATH (for example /usr/local/bin/claude); any further lines are ignored. The flags are fixed by the engine and are part of the security boundary — the CLI runs with no tools, no project settings, a read-only sandbox for codex, an empty working directory and a minimal environment — so they cannot be changed from here. A program whose name is not claude or codex is refused; one that does not match the selected engine is ignored and the engine default runs.' },
 
   { section: 'KnowBe4', key: 'knowbe4.enabled', label: 'KnowBe4 integration', type: 'boolean',
     help: 'Master switch. Off means neither direction runs.' },
@@ -664,7 +822,13 @@ export const FIELDS = [
   { section: 'Verify', key: 'signinVerify.subject', label: 'Email subject', type: 'text',
     help: 'Deliberately contains "security" so an attacker\'s delete-the-warnings rule catches it. {code} is added automatically if you leave it out, so replies can be matched back.' },
   { section: 'Verify', key: 'signinVerify.body', label: 'Email body', type: 'textarea',
-    help: 'One line per row. Placeholders: {name} {when} {where} {reply} {helpdesk}. No links — the message asks the person to reply or call, because our own training says not to click links in security email.' },
+    help: 'One line per row. Placeholders: {name} {when} {where} {reply} {helpdesk} {sender} {org} {code}. {sender} is the Security sender name under Branding ("District Security" by default), {org} your organisation name, and {code} the per-message reference staff can quote to the help desk. No links — the message asks the person to reply or call, because our own training says not to click links in security email.' },
+  { section: 'Verify', key: 'signinVerify.scanAccount', label: 'Scan the account when a verification resolves', type: 'boolean',
+    help: 'On by default. When a verification closes, read the account for takeover persistence — forwarding, forwarding addresses, delegates and mail-capable OAuth grants — so the all-clear carries receipts and a hidden forward is caught even when the person never replies. Read-only; it changes nothing.' },
+  { section: 'Verify', key: 'signinVerify.notifyOnClear', label: 'Email an all-clear when it resolves clean', type: 'boolean',
+    help: 'On by default. Sends the notification recipients a short all-clear — who confirmed, where the email ended up, and that the scan found nothing — so a resolved verification is a record, not silence. Turn it off if only the problems should email.' },
+  { section: 'Verify', key: 'signinVerify.notifyOnReview', label: 'Email a needs-review when it cannot be confirmed', type: 'boolean',
+    help: 'On by default. When nobody answered and the scan could not complete, "clean" cannot be claimed, so this surfaces it for a human rather than letting it pass silently. The louder "account takeover likely" alarm always sends regardless of this setting.' },
 
   { section: 'Student notices', key: 'studentVpn.enabled', label: 'Queue student VPN sign-ins for building admins', type: 'boolean',
     help: 'When a student account signs in through a VPN or privacy relay, add it to a queue for that building\'s administrator to review. Nothing is emailed to a student automatically — an administrator reviews each one and chooses to send the handbook notice or dismiss it (for example, an iPhone\'s default Private Relay). Needs student sign-in scanning on (Sign-in risk tab).' },
@@ -695,6 +859,12 @@ export const FIELDS = [
     help: 'Keeps sounding while the alert is still NEW. 0 sounds once per alert. Something like 120 suits a console left open on a wall screen.' },
   { section: 'Sounds', key: 'sound.pollSeconds', label: 'Check for new alerts every (seconds)', type: 'number',
     help: 'How often each open console asks the server. New alerts are only as fresh as the ingest schedule (Schedule tab), so going below 15 buys nothing.' },
+  { section: 'Swept-mail notice', key: 'sweep.notifyUsers', label: 'Email users when their mail is swept to Trash', type: 'boolean',
+    help: 'Off by default. When on, each person whose mail a sweep moves to Trash gets an email telling them it was removed and why. The message never includes the phishing subject or any link — that would re-expose the lure — it points them at the labelled message in their Trash. A large sweep sends one email per affected mailbox. Needs email notifications on (Notifications tab).' },
+  { section: 'Swept-mail notice', key: 'sweep.helpdesk', label: 'Help desk (shown in the email)', type: 'text' },
+  { section: 'Swept-mail notice', key: 'sweep.notifySubject', label: 'Email subject', type: 'text' },
+  { section: 'Swept-mail notice', key: 'sweep.notifyBody', label: 'Email body', type: 'textarea',
+    help: 'One line per row. Placeholders: {name} {count} {label} {helpdesk}. {count} renders as "a message" or "N messages"; {label} is the warning label put on swept mail. Deliberately no link to the message — a mail client would re-render the lure.' },
   { section: 'Quarantine', key: 'quarantine.notify', label: 'Email when messages are held in quarantine', type: 'boolean',
     help: 'A digest to the notify list for new holds, at most one per ten minutes. Held mail never reached anyone, so this is awareness rather than an alarm — but a superintendent-impersonation ACH request aimed at accounts payable is worth knowing about the same hour, because the attacker will usually try again by phone.' },
   { section: 'Hunt', key: 'hunt.senderWindowDays', label: 'Search sender indicators within (days) of first sighting', type: 'number',
@@ -714,7 +884,31 @@ export const FIELDS = [
   { section: 'Alerts', key: 'alerts.anonymizerOrgs', label: 'VPN / hosting network owners', type: 'text',
     help: 'Never auto-suppressed, whatever else matches. A datacentre or VPN address is not somebody at home — Cloudflare WARP alone is a large share of student sign-ins. Anonymiser wins over residential on a tie.' },
   { section: 'Alerts', key: 'alerts.benignNetworks', label: 'Known-benign login networks (by prefix)', type: 'text',
-    help: 'Comma-separated "prefix=Label", e.g. "203.0.113.=Neighbouring district". A Suspicious login from one of these is filed BENIGN with the network named. Add your region\'s home ISPs and nearby colleges (dual enrolment). Residential and mobile carriers only — do NOT add VPN, proxy or hosting ranges (Cloudflare WARP, OVH, Fastly), or you will hide the logins that actually matter.' }
+    help: 'Comma-separated "prefix=Label", e.g. "203.0.113.=Neighbouring district". A Suspicious login from one of these is filed BENIGN with the network named. Add your region\'s home ISPs and nearby colleges (dual enrolment). Residential and mobile carriers only — do NOT add VPN, proxy or hosting ranges (Cloudflare WARP, OVH, Fastly), or you will hide the logins that actually matter.' },
+
+  { section: 'Updates', key: 'updates.checkEnabled', label: 'Check GitHub for new Warden releases', type: 'boolean',
+    help: 'Off by default. Warden is an intranet tool and makes no outbound calls you have not turned on; this is one of them. When enabled, a daily job asks the public GitHub Releases API whether a newer Warden has shipped and shows what changed on the Updates page. It never downloads or installs anything — upgrading stays a deliberate action you run on the host.' },
+  { section: 'Updates', key: 'updates.repo', label: 'Release source (owner/name)', type: 'text',
+    help: 'Which GitHub repository to check, as "owner/name". The default tracks Warden itself (mmeltonpts/Warden); point it at your own fork if you cut your own releases.' },
+  { section: 'Updates', key: 'updates.includePrerelease', label: 'Include pre-releases', type: 'boolean',
+    help: 'Every Warden release so far is a pre-release (the 0.x line), so leave this on or the check never finds an update. Turn it off once you only want to be told about stable 1.0+ releases.' },
+  { section: 'Sign-in risk', key: 'flagScan.enabled', label: 'Auto-scan flagged accounts for takeover persistence', type: 'boolean',
+    help: 'When a sign-in is flagged, automatically read the account for forwarding, forwarding addresses, delegates and mail-capable OAuth grants, and write the result onto the flag — so a flagged account shows up in /risk already checked, instead of a responder running the account check by hand on each one. Read-only; it changes nothing. A flag where persistence is found is moved to INVESTIGATING and (below) can email the team.' },
+  { section: 'Sign-in risk', key: 'flagScan.minScore', label: 'Only auto-scan flags at or above this score', type: 'number',
+    help: 'Leave at 0 to use the risk flag threshold. A specific score scans only stronger flags.' },
+  { section: 'Sign-in risk', key: 'flagScan.maxPerRun', label: 'Max accounts to auto-scan per run', type: 'number',
+    help: 'A cap on GAM load. Each account is four quick reads; 25 per run at the cadence below is plenty for a normal flag rate.' },
+  { section: 'Sign-in risk', key: 'flagScan.scanStudents', label: 'Auto-scan student accounts too', type: 'boolean',
+    help: 'Off by default — flags are overwhelmingly staff and students add volume. Turn on to scan flagged student accounts as well.' },
+  { section: 'Sign-in risk', key: 'flagScan.notify', label: 'Email when a flagged account has persistence', type: 'boolean',
+    help: 'Send the notification recipients a short digest when the auto-scan finds forwarding, delegates or a mail-capable grant on a flagged account. A clean scan is recorded on the flag silently.' },
+  { section: 'Sign-in risk', key: 'flagScan.autoCloseClean', label: 'Auto-close flags whose scan is clean', type: 'boolean',
+    help: 'Mark a NEW flag BENIGN when its auto-scan completed and found nothing, so only flags that need a person stay in /risk. A flag that got a sign-in verification email waits for it instead, and is closed only if the verification comes back all-clear; a NO reply, hidden email, finding or incomplete scan always stays open. Recorded in the audit log as system:flagscan / system:verify.' },
+
+  { section: 'Schedule', key: 'schedule.flagScanMinutes', label: 'Auto-scan flagged accounts every (minutes)', type: 'number',
+    help: 'How often to scan NEW flags. Does nothing unless auto-scan is turned on under Sign-in risk.' },
+  { section: 'Schedule', key: 'schedule.updateCheckMinutes', label: 'Check for Warden updates every (minutes)', type: 'number',
+    help: 'Daily (1440) is plenty — a release is not an emergency. 0 disables (so does turning the update check off above).' }
 ] as const;
 
 /**
@@ -734,6 +928,15 @@ export const FIELDS = [
  * Any key added to DEFAULTS after a settings row exists depends on this merge.
  */
 export async function getSettings(prisma: PrismaClient): Promise<WardenSettings> {
+  const s = await loadSettings(prisma);
+  // Apply branding as a module default, the same once-and-forget pattern as setDefaultTz. Every
+  // path that sends mail reads settings first, so the mailer's product/org name is always current
+  // without threading branding through render() and every digest call site.
+  setBrand(s.branding);
+  return s;
+}
+
+async function loadSettings(prisma: PrismaClient): Promise<WardenSettings> {
   const row = await prisma.wardenSetting.findUnique({ where: { key: KEY } });
   if (!row) return DEFAULTS;
   try {

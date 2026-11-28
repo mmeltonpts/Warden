@@ -29,7 +29,7 @@ import { PrismaClient } from '@prisma/client';
 import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
 import { splitCsv } from '../src/lib/worker';
-import { extractPayloadHosts, extractPayloadUrls, dedupeKey } from '../src/lib/reports';
+import { extractPayloadHosts, extractPayloadUrls, dedupeKey, parseReportBody } from '../src/lib/reports';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
 
 const prisma = new PrismaClient();
@@ -264,6 +264,13 @@ export async function run(opts: { days?: number } = {}) {
       let realBody = '';
       let hosts: string[] = [];
       let urls: string[] = [];
+      // The From of the actual fetched message. Google's `fromHeader` is the alert's attribution
+      // — and for a "spam spike" that bundles hundreds of messages it is only ONE of them, so it
+      // can name a different sender than the message we pull by Message-ID (observed: a spike
+      // attributed to a student account while the retrieved message was a KnowBe4 notice). When
+      // we have the real message, its own From is the honest sender; Google's value is kept in
+      // the body header, labelled, so the grouping is still visible.
+      let realFrom: string | undefined;
       const alreadyFetched = existingReport?.bodyText?.includes(BODY_MARKER) ?? false;
       if (cfg.fetchBodies && data.rfcMessageId && !alreadyFetched) {
         realBody = await gam(
@@ -276,15 +283,26 @@ export async function run(opts: { days?: number } = {}) {
           const own = [s.domains.staff, s.domains.students].filter(Boolean);
           hosts = extractPayloadHosts(realBody, own);
           urls = extractPayloadUrls(realBody, own);
+          realFrom = parseReportBody(realBody, data.recipient, own).originalSender;
           fetched++;
         }
       }
+      // Prefer the fetched message's real sender; fall back to Google's alert attribution.
+      const sender = realFrom ?? data.fromHeader;
+      const senderMismatch = !!realFrom && !!data.fromHeader &&
+        realFrom.toLowerCase() !== data.fromHeader.toLowerCase();
 
       const header =
         `[Google Workspace Alert Center — ${type}]\n` +
         `Severity: ${data.severity ?? 'unknown'}\n` +
         `Reported by: ${data.recipient}\n` +
-        `Sender: ${data.fromHeader ?? 'unknown'}\n` +
+        `Sender: ${sender ?? 'unknown'}\n` +
+        // A spam-spike alert groups many messages under one representative From. When that
+        // differs from the message actually retrieved, show it as the grouping it is — not as
+        // a second "sender" — so a bundled address never reads as the message's sender.
+        (senderMismatch
+          ? `Google grouped this spike under: ${data.fromHeader} (1 of ${data.messageCount} messages; not necessarily this message's sender)\n`
+          : '') +
         `Subject: ${data.subject ?? 'unknown'}\n` +
         `Messages in alert: ${data.messageCount}\n` +
         (shas.length ? `Attachment SHA-256:\n  ${shas.join('\n  ')}\n` : '') +
@@ -298,7 +316,7 @@ export async function run(opts: { days?: number } = {}) {
         reportedAt: data.createTime,
         reportedTo: 'google-alert-center',
         source: 'GOOGLE_ALERT',
-        originalSender: data.fromHeader,
+        originalSender: sender,
         originalSubject: data.subject,
         originalTo: data.recipient,
         payloadHosts: JSON.stringify(hosts),

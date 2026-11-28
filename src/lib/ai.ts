@@ -18,6 +18,9 @@
  * Everything here is advisory. A model verdict never gates a sweep — a human does.
  */
 import { spawn } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 export type AiStatus = 'ok' | 'disabled' | 'unavailable' | 'timeout' | 'bad_output';
 
@@ -30,24 +33,71 @@ export interface AiResult<T> {
 
 export interface AiSettings {
   enabled: boolean;
-  command: string[]; // e.g. ["claude","-p","{prompt}","--output-format","json"]
+  /** Which agent CLI to run: 'claude' (default) or 'codex'. Drives the effective command. */
+  engine?: string;
+  command: string[]; // custom override; e.g. ["claude","-p","{prompt}","--output-format","json"]
   timeoutSeconds: number;
 }
 
 /**
- * The only program the AI command may launch. `ai.command` is spawned directly (no shell),
- * so an admin who could set an arbitrary binary — `/bin/sh`, `curl`, anything — would have
- * code execution as the `warden` user, which reaches the GAM service-account key. The flags
- * stay configurable so the CLI can be tuned; the program does not. This closes the one place
- * a stolen or malicious ADMIN session could turn a setting into host code execution.
+ * The arguments Warden runs each engine with. FIXED — not a default an admin can edit.
+ *
+ * The binary allow-list below used to be described as closing the path from a stolen ADMIN
+ * session to host code execution. It did not, while the flags were free: `claude -p {prompt}
+ * --dangerously-skip-permissions` passes a basename check, and after that every phishing body
+ * handed to triage is attacker-authored instruction text for an agent with a shell, running as
+ * the warden user. So the flags are pinned here, and they pin the CLI down as well:
+ *
+ *   claude  `--tools ""` disables every built-in tool (the model can only answer);
+ *           `--setting-sources user` ignores project/local settings that could re-enable them;
+ *           `--strict-mcp-config` loads no MCP servers. Verified against Claude Code 2.1.283 on
+ *           the live box, 2026-10-14.
+ *   codex   `--sandbox read-only` (no writes, no network); `--skip-git-repo-check` because the
+ *           working directory below is deliberately not a repository.
+ *
+ * The working directory and environment are pinned in `invoke` for the same reason.
  */
-export const AI_ALLOWED_BINARY = 'claude';
+export const AI_FIXED_ARGS: Record<string, string[]> = {
+  claude: ['-p', '{prompt}', '--output-format', 'json', '--tools', '', '--setting-sources', 'user', '--strict-mcp-config'],
+  codex: ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '{prompt}']
+};
+
+/** The default program per engine; a custom `ai.command` may replace only the program. */
+export const AI_DEFAULT_COMMANDS: Record<string, string[]> = {
+  claude: ['claude', ...AI_FIXED_ARGS.claude],
+  codex: ['codex', ...AI_FIXED_ARGS.codex]
+};
+
+/**
+ * The command Warden actually runs. Driven by the chosen engine, so an admin only has to pick
+ * claude vs codex. A custom `command` contributes ONLY its program (argv[0]) — for an install
+ * outside PATH — and only when that program's basename matches the engine, so switching the
+ * engine can never leave a stale `claude …` pointed at codex. Its remaining arguments are
+ * ignored: the flags are part of the privilege boundary, not a tuning knob.
+ */
+export function resolveAiCommand(s: AiSettings): string[] {
+  const engine = s.engine === 'codex' ? 'codex' : 'claude';
+  const cmd = s.command ?? [];
+  const bin = String(cmd[0] ?? '').trim();
+  const base = bin.replace(/\\/g, '/').split('/').pop();
+  if (bin && base === engine) return [bin, ...AI_FIXED_ARGS[engine]];
+  return AI_DEFAULT_COMMANDS[engine];
+}
+
+/**
+ * The programs the AI command may launch. The command is spawned directly (no shell), so the
+ * PROGRAM is restricted to a supported agent CLI — Anthropic's Claude Code (`claude`) or OpenAI's
+ * Codex (`codex`). Anything else (/bin/sh, curl, …) would be host code execution as the warden
+ * user, which holds the GAM key. This is one layer; AI_FIXED_ARGS and the spawn options in
+ * `invoke` are the others.
+ */
+export const AI_ALLOWED_BINARIES = ['claude', 'codex'] as const;
 export function aiCommandReason(command: string[] | undefined): string | null {
   const bin = String(command?.[0] ?? '').trim();
   if (!bin) return 'No AI command is set.';
   const base = bin.replace(/\\/g, '/').split('/').pop() ?? bin;
-  if (base !== AI_ALLOWED_BINARY) {
-    return `AI command must run the Claude CLI ("${AI_ALLOWED_BINARY}"), not "${base}". The flags are configurable; the program is not.`;
+  if (!(AI_ALLOWED_BINARIES as readonly string[]).includes(base)) {
+    return `AI command must run a supported agent CLI (${AI_ALLOWED_BINARIES.join(' or ')}), not "${base}". The flags are configurable; the program is not.`;
   }
   return null;
 }
@@ -60,20 +110,55 @@ function serialise<T>(fn: () => Promise<T>): Promise<T> {
   return next as Promise<T>;
 }
 
+/**
+ * Where the CLI runs: an empty directory of its own, never the app tree. An agent CLI reads
+ * instruction files and settings from its working directory, so running it in /opt/warden
+ * loaded the repository CLAUDE.md as context and would have honoured a `.claude/settings.json`
+ * there — a place an ADMIN-editable setting must never be able to reach. It sits under HOME
+ * (/var/lib/warden on the box: the service's one writable path) and is created on first use.
+ */
+export function aiWorkingDir(): string {
+  const dir = process.env.WARDEN_AI_CWD || path.join(process.env.HOME || os.homedir(), 'ai-cwd');
+  try { mkdirSync(dir, { recursive: true }); } catch { /* spawn reports a missing cwd itself */ }
+  return dir;
+}
+
+/**
+ * What the CLI inherits: not the service environment. `EnvironmentFile=/opt/warden/.env` puts
+ * DATABASE_URL, WARDEN_MASTER_KEY and SESSION_SECRET in this process. A child that cannot run
+ * tools has no use for them, and a child that somehow could must not have them. Pass-through is
+ * an allow-list: what the CLIs need to start and to authenticate, nothing of Warden's.
+ */
+export const AI_ENV_PASSTHROUGH = [
+  'PATH', 'HOME', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TZ', 'NODE_ENV',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME',
+  'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  // A Windows dev box: the CLI cannot start without these.
+  'SYSTEMROOT', 'SystemRoot', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT'
+] as const;
+export function aiEnv(from: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const k of AI_ENV_PASSTHROUGH) if (from[k] !== undefined) out[k] = from[k];
+  return out;
+}
+
 async function invoke(settings: AiSettings, prompt: string): Promise<AiResult<string>> {
   if (!settings.enabled) return { status: 'disabled' };
 
-  // The program is allow-listed (see AI_ALLOWED_BINARY). A disallowed binary never spawns.
-  const reason = aiCommandReason(settings.command);
+  // The engine (claude|codex) picks the command; a custom one is used only if its program matches.
+  const command = resolveAiCommand(settings);
+  // The program is allow-listed (see AI_ALLOWED_BINARIES). A disallowed binary never spawns.
+  const reason = aiCommandReason(command);
   if (reason) return { status: 'unavailable', error: reason };
 
-  const [bin, ...rest] = settings.command;
+  const [bin, ...rest] = command;
   const args = rest.map((a) => a.replace('{prompt}', prompt));
 
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], cwd: aiWorkingDir(), env: aiEnv() as NodeJS.ProcessEnv });
     } catch {
       return resolve({ status: 'unavailable', error: `cannot spawn ${bin}` });
     }
@@ -217,6 +302,122 @@ ${facts}
       /* not an envelope */
     }
     return { status: 'ok', data: r.raw };
+  });
+}
+
+// ─── interactive assistant ───────────────────────────────────────────────────
+
+/**
+ * A sweep Claude PROPOSES. It is never executed here. The /assistant page turns it into a
+ * "Load into Sweep" button that drops the operator into the normal sweep flow — dry-run,
+ * assertSweepSafe, typed confirm, trash-not-delete. Claude's only job is to pre-fill a SAFE
+ * scope; the guard rails downstream are what make it safe, exactly as for a hand-typed sweep.
+ */
+export interface ProposedSweep {
+  kind: 'sweep';
+  query: string; // a Gmail search, subject/lure-anchored, never sender-only
+  rationale: string;
+}
+
+/**
+ * A gateway / mail-flow rule Claude proposes to STOP a campaign at the edge — the fix when
+ * blocking senders one by one cannot keep up (a rotating-sender snowshoe like the pension-poach
+ * case). Not applied by anyone here: it is saved to the Rules catalog for an admin to apply in
+ * the Google Admin console. `spec` is the concrete steps/conditions to enter there.
+ */
+export interface ProposedRule {
+  name: string;
+  spec: string;
+  rationale?: string;
+}
+
+export interface AssistantReply {
+  answer: string; // the chat answer, plain prose
+  proposal?: ProposedSweep; // present only when a cleanup is the obvious next step
+  rule?: ProposedRule; // present only when a gateway rule is the right prevention
+}
+
+const ASSISTANT_PROMPT = (context: string, question: string) => `
+You are Claude, assisting a K-12 school district's incident responder INSIDE the Warden
+console. Answer the question concisely and practically. You cannot mutate anything — a human
+acts on what you say — but when a "WARDEN STATE" snapshot appears below, it is REAL, read-only
+data about this district and is authoritative for what Warden has recorded: answer from it, and
+never claim you have no access when it is present. For live mailbox contents that are not in the
+snapshot, say what a read-only scan would check (and, if the context says you may offer a scan,
+propose a safe scope query for it).
+
+If, and only if, the question is about cleaning up a mail campaign that is clearly unwanted,
+you MAY propose ONE sweep. The sweep is not executed by you — it is handed to the operator as
+a pre-filled action that still goes through Warden's dry-run and typed confirmation. So the
+proposed query MUST be safe:
+- NEVER scope on sender alone. A sender-only sweep deletes a partner's legitimate mail and
+  Warden refuses it outright. Anchor on a distinctive SUBJECT or lure phrase.
+- Exclude internal senders so responders' own warnings are never caught (e.g. add
+  -from:<your staff domain> when you can infer it from the context).
+- Gmail cannot reliably match a bare domain inside a URL, so do not build the query from a
+  payload host.
+Omit the proposal entirely for anything that is not a clear-cut mail cleanup.
+
+You MAY also propose a GATEWAY RULE when prevention — not just cleanup — is what is needed: a
+campaign that rotates its sender (many throwaway domains, one message each) cannot be stopped by
+blocking senders, so the fix is a Google Admin content-compliance rule. The rule is not applied by
+you; it is saved to the Rules catalog for an admin to enter in the Admin console. Offer one only
+when it is clearly warranted. When you do:
+- Match the campaign's THEME plus a distinctive HOOK (e.g. the topic words AND a booking-link or
+  "schedule a call" pattern), NOT one exact subject phrase — attackers rotate the wording, so a
+  single-phrase rule goes stale within days.
+- Include an allow-list BYPASS for the legitimate senders that share that theme, so real mail is
+  never quarantined.
+- Format the "spec" as clear NUMBERED STEPS, each on its own line (use real line breaks "\n"),
+  plain text — no Markdown symbols — so it is readable, not one long paragraph.
+
+Reply with ONLY a JSON object, no prose outside it:
+{"answer":"your answer in plain sentences",
+ "proposal":{"kind":"sweep","query":"a safe Gmail search","rationale":"one sentence"},
+ "rule":{"name":"short rule name","spec":"the concrete Google Admin content-compliance steps/conditions + action","rationale":"one sentence"}}
+Omit "proposal" when there is no clean sweep to offer, and omit "rule" when no gateway rule is warranted.
+
+${context ? `CONTEXT the operator attached (read-only):\n${context.slice(0, 8000)}\n\n` : ''}QUESTION:
+${question.slice(0, 4000)}
+`.trim();
+
+/**
+ * One turn of the interactive assistant. Serialised like every other call against the single
+ * Claude session. Returns the prose answer and, when it fits, a sweep the UI can hand to the
+ * gated flow. A reply that is not valid JSON is still shown to the operator as plain text
+ * (bad_output carries the raw), because a useful answer should not be lost to a format slip.
+ */
+export function askAssistant(
+  settings: AiSettings,
+  question: string,
+  context = ''
+): Promise<AiResult<AssistantReply>> {
+  return serialise(async () => {
+    const r = await invoke(settings, ASSISTANT_PROMPT(context, question));
+    if (r.status !== 'ok') return { status: r.status, error: r.error, raw: r.raw };
+    const data = extractJson<AssistantReply>(r.raw ?? '');
+    if (data && typeof data.answer === 'string') {
+      // Drop a malformed proposal/rule rather than surface a half-built action.
+      const p = data.proposal;
+      const proposal =
+        p && p.kind === 'sweep' && typeof p.query === 'string' && p.query.trim()
+          ? { kind: 'sweep' as const, query: p.query.trim(), rationale: String(p.rationale ?? '') }
+          : undefined;
+      const rr = data.rule;
+      const rule =
+        rr && typeof rr.name === 'string' && rr.name.trim() && typeof rr.spec === 'string' && rr.spec.trim()
+          ? { name: rr.name.trim(), spec: rr.spec.trim(), rationale: String(rr.rationale ?? '') }
+          : undefined;
+      return { status: 'ok' as const, data: { answer: data.answer, proposal, rule }, raw: r.raw };
+    }
+    // Fall back to the envelope's plain text so the operator still gets the answer.
+    try {
+      const env = JSON.parse(r.raw ?? '');
+      if (typeof env?.result === 'string') return { status: 'ok', data: { answer: env.result }, raw: r.raw };
+    } catch {
+      /* not an envelope */
+    }
+    return { status: 'bad_output', raw: r.raw };
   });
 }
 

@@ -3,7 +3,7 @@
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
-  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward
+  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward, Bot, ArrowUpCircle, Gavel
 } from 'lucide-react';
 
 const ITEMS = [
@@ -13,14 +13,17 @@ const ITEMS = [
   { href: '/edr', label: 'Endpoints', icon: Laptop, min: 'RESPONDER' },
   { href: '/grants', label: 'OAuth grants', icon: KeyRound, min: 'ANALYST' },
   { href: '/forwarding', label: 'Forwarding', icon: Forward, min: 'ANALYST' },
+  { href: '/rules', label: 'Rules', icon: Gavel, min: 'ADMIN' },
   { href: '/verify', label: 'Verify', icon: MailCheck, min: 'RESPONDER' },
   { href: '/quarantine', label: 'Quarantine', icon: ShieldBan, min: 'ADMIN' },
+  { href: '/assistant', label: 'Assistant', icon: Bot, min: 'ADMIN' },
   { href: '/scope', label: 'Scope', icon: Search, min: 'ANALYST' },
   { href: '/jobs', label: 'Jobs', icon: ListChecks, min: 'ANALYST' },
   { href: '/accounts', label: 'Accounts', icon: UserSearch, min: 'ANALYST' },
   { href: '/audit', label: 'Audit', icon: ScrollText, min: 'ANALYST' },
   { href: '/knowbe4', label: 'KnowBe4', icon: GraduationCap, min: 'ANALYST' },
   { href: '/users', label: 'Users', icon: Users, min: 'ADMIN' },
+  { href: '/updates', label: 'Updates', icon: ArrowUpCircle, min: 'ADMIN' },
   { href: '/settings', label: 'Settings', icon: Settings, min: 'ADMIN' }
 ] as const;
 
@@ -29,12 +32,17 @@ const RANK: Record<string, number> = { ANALYST: 1, RESPONDER: 2, ADMIN: 3 };
 export function Nav({
   role,
   displayName,
-  counts
+  counts,
+  brandName = 'Warden',
+  tagline = 'incident response'
 }: {
   role: string;
   displayName: string;
   /** Open-item counts per href, so a queue filling up is visible from any page. */
   counts?: Record<string, number>;
+  /** Product name and tagline, set in Settings → Branding so a district can rebrand the console. */
+  brandName?: string;
+  tagline?: string;
 }) {
   // Without this every link rendered identically, so after a ten-minute interruption the
   // only way to tell Reports from Alerts — near-identical screens — was the h1.
@@ -43,8 +51,8 @@ export function Nav({
   return (
     <nav className="flex w-52 shrink-0 flex-col border-r bg-bg-nav">
       <div className="border-b px-4 py-4">
-        <div className="text-sm font-semibold tracking-wide">WARDEN</div>
-        <div className="text-xs text-text-muted">incident response</div>
+        <div className="text-sm font-semibold tracking-wide">{brandName.toUpperCase()}</div>
+        <div className="text-xs text-text-muted">{tagline}</div>
       </div>
 
       <div className="flex-1 space-y-0.5 p-2">

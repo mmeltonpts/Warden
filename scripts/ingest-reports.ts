@@ -15,7 +15,7 @@ import { PrismaClient } from '@prisma/client';
 import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
 import { parseReportBody, isKnownGood, campaignKey, reportQuery, dedupeKey } from '../src/lib/reports';
-import { gamCompleted } from '../src/lib/gam';
+import { gamCompleted, isTransientGamError } from '../src/lib/gam';
 
 const prisma = new PrismaClient();
 
@@ -104,10 +104,25 @@ export async function run(opts: { days?: number } = {}) {
   const query = reportQuery(addresses, days);
   console.log(`scanning ${s.domains.staff} (${days}d lookback) for: ${query}`);
 
-  const scan = await gam(s.gamPath, [
+  const scanArgs = [
     'domains_ns', s.domains.staff, 'print', 'messages',
     'query', query, 'headers', 'From,To,Subject,Date'
-  ]);
+  ];
+  // Retry a TRANSIENT failure (a momentary 401/Invalid Credentials, a rate limit, a 5xx) a
+  // couple of times before giving up. A single such blip on one 30-minute cycle used to record
+  // the whole ingest as failed; the data was readable seconds later. A deterministic failure is
+  // not retried (see isTransientGamError) — it still fails loudly below, immediately.
+  let scan = await gam(s.gamPath, scanArgs);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (gamCompleted(scan.code, scan.timedOut, scan.stderr)) break;
+    if (scan.timedOut || !isTransientGamError(scan.stderr)) break;
+    const waitMs = attempt * 5000;
+    console.warn(
+      `report scan: transient GAM error (exit ${scan.code}) — retry ${attempt}/2 after ${waitMs / 1000}s`
+    );
+    await new Promise((r) => setTimeout(r, waitMs));
+    scan = await gam(s.gamPath, scanArgs);
+  }
 
   // A scan that did not finish is NOT "no reports". GAM aborting (a disabled mailbox, a quota
   // error, a timeout) returns the same zero rows as a genuinely quiet week, and the ingest used
@@ -134,6 +149,7 @@ export async function run(opts: { days?: number } = {}) {
   let suppressed = 0;
   let skipped = 0;
   let backfilled = 0;
+  let ownNotices = 0;
   const createdIds: string[] = [];
   const campaigns = new Map<string, number>();
 
@@ -159,6 +175,18 @@ export async function run(opts: { days?: number } = {}) {
     ], 120_000)).out;
 
     const parsed = parseReportBody(body, mailbox, [s.domains.staff, s.domains.students].filter(Boolean));
+
+    // Warden's own notifications (swept-mail notices, digests, alerts) are sent from mail.from.
+    // When a staff member clicks Phish Alert on one, it lands in the report mailbox and is scanned
+    // here — do NOT file Warden's own notice as a phishing report, or the console reports its own
+    // mail as a campaign. That is a feedback loop; skip it. (The reporter is still spared the "was
+    // this handled?" worry because the notice simply never becomes a triage item.)
+    const from = (parsed.originalSender ?? '').trim().toLowerCase();
+    if (from && s.mail.from && from === s.mail.from.trim().toLowerCase()) {
+      ownNotices++;
+      continue;
+    }
+
     const kg = isKnownGood(parsed, knownGood);
     const reportedTo = (c[col('To')] ?? '').toLowerCase();
 
@@ -210,7 +238,7 @@ export async function run(opts: { days?: number } = {}) {
     }
   }
 
-  console.log(`\n${created} new, ${backfilled} backfilled with bodies, ${suppressed} suppressed as known-good, ${skipped} already complete`);
+  console.log(`\n${created} new, ${backfilled} backfilled with bodies, ${suppressed} suppressed as known-good, ${ownNotices} Warden notices skipped, ${skipped} already complete`);
   if (campaigns.size) {
     console.log('\ngrouped into campaigns:');
     for (const [k, n] of [...campaigns.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15)) {
@@ -218,7 +246,7 @@ export async function run(opts: { days?: number } = {}) {
     }
   }
 
-  return { created, backfilled, suppressed, skipped, createdIds };
+  return { created, backfilled, suppressed, skipped, ownNotices, createdIds };
 }
 
 // CLI entry point only. Importing this module (tick.ts does) must not run anything.

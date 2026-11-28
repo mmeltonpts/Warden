@@ -12,16 +12,17 @@
  */
 import { readFile } from 'node:fs/promises';
 import { prisma } from './db';
-import { getSettings, notifyRecipients } from './settings';
+import { getSettings, notifyRecipients, type WardenSettings } from './settings';
 import { isOwnTraffic } from './hunt';
 import { sendMail, sweepNotice, verifyAlert } from './mailer';
 import { errText } from './errors';
 import {
   runScope, runSweep, runVerify, parseSweepResult, assertSweepSafe,
   protectiveSuffix, ACCOUNT_CHECKS, flagsFromAccountCheck, parseAccountCheck,
-  UnsafeQueryError, DestructiveDisabledError, LOG_DIR, labelSwept, sweptMailboxes,
-  runTrashSelected, assertGamPath, type TrashItem
+  UnsafeQueryError, DestructiveDisabledError, LOG_DIR, labelSwept, sweptMailboxes, sweptMailboxCounts,
+  runTrashSelected, verifyTrashedIds, assertGamPath, type TrashItem
 } from './gam';
+import { protectedFindingReason } from './sweep-gate';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -29,7 +30,7 @@ type G = typeof globalThis & { wardenWorker?: { running: boolean; stop: boolean 
 const g = globalThis as G;
 
 /** Parse a GAM `print messages` CSV into finding rows. */
-function parseMessagesCsv(text: string) {
+export function parseMessagesCsv(text: string) {
   const lines = text.split(/\r?\n/).filter(Boolean);
   if (lines.length < 2) return [];
   const header = splitCsv(lines[0]);
@@ -70,8 +71,32 @@ export function splitCsv(line: string): string[] {
   return out;
 }
 
-async function readIfExists(p: string): Promise<string> {
-  try { return await readFile(p, 'utf8'); } catch { return ''; }
+/**
+ * Why a completed run's output cannot be read as a message list, or null when it can.
+ *
+ * GAM 7 prints the CSV title row even when nothing matched — a clean verify on the live box is
+ * a 49-byte, header-only file. So an EMPTY file from a run that claims completion is not "zero
+ * messages"; it is output that never arrived, and it must not read as clean. A header without
+ * the columns the parser keys on is the same failure in a different coat: every field would map
+ * to null and the rows would be counted without being read.
+ */
+export function messagesOutputReason(text: string): string | null {
+  const first = text.split(/\r?\n/).find((l) => l.trim()) ?? '';
+  if (!first) return 'output is empty — GAM prints a header row even when nothing matches';
+  const header = splitCsv(first).map((h) => h.trim());
+  const missing = ['User', 'id', 'From', 'Subject'].filter((c) => !header.includes(c));
+  if (missing.length) return `unexpected header (missing ${missing.join(', ')}): "${first.slice(0, 120)}"`;
+  return null;
+}
+
+/**
+ * Read a job's output file. A read failure THROWS — into `runOne`'s catch, which records ERROR.
+ * The old `readIfExists` returned '' on any error; '' parses to zero rows, and zero rows on a
+ * completed verify was "Verified clean". The file was created by this process moments earlier,
+ * so if it cannot be read that is a fault to report, not an empty mailbox.
+ */
+async function readOutput(p: string): Promise<string> {
+  return readFile(p, 'utf8');
 }
 
 async function doScope(job: { id: string; domainKey: string; query: string | null; operatorId: string }) {
@@ -86,7 +111,11 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
    * Only Warden's own traffic is dropped. [Phish Alert] report copies stay visible: they
    * are the record of who reported, and the sweep already spares them by subject.
    */
-  const rows = parseMessagesCsv(await readIfExists(r.logPath)).filter(
+  const text = await readOutput(r.logPath);
+  // Only a run that claims completion is held to the output check; a killed run is already
+  // INCOMPLETE and its truncated file is expected.
+  const bad = r.completed ? messagesOutputReason(text) : null;
+  const rows = parseMessagesCsv(text).filter(
     (x) => !isOwnTraffic({ from: String(x.sender ?? ''), subject: x.subject ?? null }, { wardenFrom: s.mail?.from, protectedSubjects: [] })
   );
   if (rows.length) {
@@ -109,7 +138,7 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
       target: s.domains[job.domainKey],
       query: job.query,
       resultCount: rows.length,
-      detail: `${rows.length} messages across ${boxes} mailboxes${r.timedOut ? ' (TIMED OUT — partial)' : ''}`
+      detail: `${rows.length} messages across ${boxes} mailboxes${r.timedOut ? ' (TIMED OUT — partial)' : bad ? ' (OUTPUT UNREADABLE — not a measurement)' : ''}`
     }
   }).catch(() => undefined);
 
@@ -119,14 +148,50 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
   return {
     exitCode: r.exitCode,
     timedOut: r.timedOut,
-    completed: r.completed,
+    completed: r.completed && !bad,
     logPath: r.logPath,
     summary: r.timedOut
       ? `TIMED OUT after ${s.scanTimeoutSeconds}s — ${rows.length} messages captured before the cutoff. This is a floor, not a total.`
       : !r.completed
         ? `GAM exited ${r.exitCode} — ${rows.length} messages captured before it stopped. This is a floor, not a total.`
-        : `${rows.length} messages across ${boxes} mailboxes`
+        : bad
+          ? `GAM finished but its output could not be read as a message list (${bad}). This is not a measurement — re-run the scope.`
+          : `${rows.length} messages across ${boxes} mailboxes`
   };
+}
+
+/** {name} {count} {label} {helpdesk} → values; an unknown placeholder is left verbatim. */
+function fillTemplate(tpl: string, vars: Record<string, string>): string {
+  return tpl.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m));
+}
+
+/**
+ * Tell each person whose mail a sweep trashed that it was removed and why. Opt-in
+ * (sweep.notifyUsers) and best-effort — a send failure never fails the sweep. The email carries
+ * NO subject or link from the phishing message, only a count, the Trash label and the help desk,
+ * so it cannot re-expose the lure. Throttled per mailbox so repeated sweeps don't spam one person.
+ */
+async function notifySweptUsers(s: WardenSettings, counts: Map<string, number>): Promise<number> {
+  if (!s.sweep.notifyUsers || counts.size === 0) return 0;
+  const label = (s.sweepWarningLabel || '').trim() || 'a security warning';
+  let sent = 0;
+  for (const [mb, n] of counts) {
+    const vars = {
+      name: mb.split('@')[0],
+      count: n === 1 ? 'a message' : `${n} messages`,
+      label,
+      helpdesk: s.sweep.helpdesk || 'the help desk'
+    };
+    const r = await sendMail(
+      s.mail,
+      [mb],
+      fillTemplate(s.sweep.notifySubject, vars),
+      fillTemplate(s.sweep.notifyBody, vars),
+      { throttleKey: `swept-${mb}` }
+    ).catch(() => ({ status: 'error' as const }));
+    if (r.status === 'sent') sent++;
+  }
+  return sent;
 }
 
 /**
@@ -135,15 +200,61 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
  * is both faster and narrower than a query sweep. Audited (with the operator's reason), and a
  * mailbox whose trash did not exit cleanly is surfaced as a failure, never counted as done.
  */
+/**
+ * Turn the finding ids a hand-pick carries back into (mailbox, Gmail id) pairs — read from the
+ * database at EXECUTION time, scoped to the sweep's parent scope, and screened again against the
+ * responder protections. The server action did the same when it queued the job; doing it here
+ * too means a queued job cannot outlive a settings change, and the worker never trusts what the
+ * form (or the row the form produced) says is safe.
+ */
+async function resolvePicks(
+  job: { id: string; parentId: string | null },
+  findingIds: string[],
+  s: WardenSettings
+): Promise<{ items: TrashItem[]; skipped: string[] }> {
+  if (!job.parentId) throw new UnsafeQueryError('Hand-picked sweep refused: it is not attached to a scope.');
+  const rows = await prisma.wardenFinding.findMany({
+    where: { id: { in: findingIds.slice(0, 500) }, jobId: job.parentId, msgId: { not: null }, mailbox: { not: null } },
+    select: { mailbox: true, msgId: true, sender: true, subject: true }
+  });
+  const items: TrashItem[] = [];
+  const skipped: string[] = [];
+  for (const r of rows) {
+    const why = protectedFindingReason(r, s);
+    if (why) skipped.push(`${r.mailbox}: "${(r.subject ?? '').slice(0, 60)}" — ${why}`);
+    else items.push({ mailbox: r.mailbox as string, id: r.msgId as string });
+  }
+  if (!items.length) {
+    throw new UnsafeQueryError(
+      skipped.length
+        ? `Hand-picked sweep refused: every selected message is protected — ${skipped.join('; ')}`
+        : 'Hand-picked sweep refused: none of the selected messages belong to this scope.'
+    );
+  }
+  return { items, skipped };
+}
+
 async function doTrashSelected(
   job: { id: string; domainKey: string; operatorId: string },
-  items: TrashItem[],
+  picks: { items: TrashItem[]; skipped: string[] },
   reason: string
 ) {
   const s = await getSettings(prisma);
-  const res = await runTrashSelected(s, items);
+  const res = await runTrashSelected(s, picks.items);
+
+  // Read back by id. GAM's exit code says the trash call succeeded; this says the message is in
+  // Trash. See verifyTrashedIds for why the second question is asked at all.
+  const ver = await verifyTrashedIds(s, res.trashedByBox);
   const op = await prisma.wardenUser.findUnique({ where: { id: job.operatorId } });
-  const completed = res.failures.length === 0;
+  const completed = res.failures.length === 0 && ver.survivors.length === 0 && ver.unverified.length === 0;
+  const problems = [
+    res.failures.length ? `FAILURES: ${res.failures.join('; ')}` : '',
+    ver.survivors.length ? `NOT IN TRASH after GAM reported success: ${ver.survivors.join(', ')}` : '',
+    ver.unverified.length ? `UNVERIFIED (could not read back): ${ver.unverified.join(', ')}` : ''
+  ].filter(Boolean).join(' — ');
+  const skippedNote = picks.skipped.length
+    ? ` — ${picks.skipped.length} protected message(s) left in place: ${picks.skipped.join('; ')}`
+    : '';
 
   await prisma.wardenAudit.create({
     data: {
@@ -152,11 +263,21 @@ async function doTrashSelected(
       target: s.domains[job.domainKey],
       resultCount: res.trashed,
       detail:
-        `hand-picked: trashed ${res.trashed}/${res.requested} selected message(s) across ${res.mailboxes} mailbox(es)` +
-        (res.failures.length ? ` — FAILURES: ${res.failures.join('; ')}` : '') +
+        `hand-picked: trashed ${res.trashed}/${res.requested} selected message(s) across ${res.mailboxes} mailbox(es); ` +
+        `${ver.checked} confirmed in Trash by id` +
+        (problems ? ` — ${problems}` : '') +
+        skippedNote +
         (reason ? ` — reason: ${reason}` : '')
     }
   }).catch(() => undefined);
+
+  // Email the affected users (opt-in). Count per mailbox from the picked items, minus any mailbox
+  // whose trash failed (don't tell someone their mail was removed when it wasn't).
+  const counts = new Map<string, number>();
+  for (const it of picks.items) { const mb = String(it.mailbox).toLowerCase(); counts.set(mb, (counts.get(mb) ?? 0) + 1); }
+  for (const f of res.failures) { const mb = f.split(':')[0]?.trim().toLowerCase(); if (mb) counts.delete(mb); }
+  const notified = await notifySweptUsers(s, counts);
+  const noteUsers = notified ? ` — ${notified} user${notified === 1 ? '' : 's'} emailed` : '';
 
   const labelNote = (s.sweepWarningLabel ?? '').trim() ? ', marked with the warning label' : '';
   return {
@@ -165,32 +286,38 @@ async function doTrashSelected(
     completed,
     logPath: '',
     summary: completed
-      ? `trashed ${res.trashed} hand-picked message(s) across ${res.mailboxes} mailbox(es)${labelNote}${reason ? ` — ${reason}` : ''}`
-      : `PARTIAL — ${res.trashed}/${res.requested} trashed; FAILURES: ${res.failures.join('; ')}. Re-run for the mailboxes that failed.`
+      ? `trashed ${res.trashed} hand-picked message(s) across ${res.mailboxes} mailbox(es), all confirmed in Trash by id${labelNote}${skippedNote}${reason ? ` — ${reason}` : ''}${noteUsers}`
+      : `PARTIAL — ${res.trashed}/${res.requested} trashed; ${problems}. Re-run for the mailboxes that failed.${skippedNote}${noteUsers}`
   };
 }
 
 async function doSweep(job: {
-  id: string; domainKey: string; query: string | null; operatorId: string; argsJson: string | null;
+  id: string; domainKey: string; query: string | null; operatorId: string; argsJson: string | null; parentId: string | null;
 }) {
+  const s = await getSettings(prisma);
+
   // Hand-picked mode: the operator ticked exact messages on a scope result, so the job carries
-  // an id list instead of a query. Trash those by (mailbox, id) — explicit ids are the narrowest
-  // possible target, so there is no query for assertSweepSafe to vet. Any other SWEEP is a
-  // normal query sweep and falls through unchanged.
+  // finding ids instead of a query. Those are resolved and screened here (resolvePicks), then
+  // trashed by (mailbox, id) — explicit ids are the narrowest possible target, so there is no
+  // query for assertSweepSafe to vet. Any other SWEEP is a normal query sweep and falls through.
   if (job.argsJson) {
-    try {
-      const parsed = JSON.parse(job.argsJson);
-      if (Array.isArray(parsed?.items) && parsed.items.length) {
-        return await doTrashSelected(job, parsed.items as TrashItem[], typeof parsed.reason === 'string' ? parsed.reason : '');
-      }
-    } catch { /* malformed argsJson: fall through to the query path, which will refuse an empty query */ }
+    let parsed: { findingIds?: unknown; items?: unknown; reason?: unknown } | null = null;
+    try { parsed = JSON.parse(job.argsJson); } catch { /* malformed argsJson: fall through to the query path, which refuses an empty query */ }
+    const reason = typeof parsed?.reason === 'string' ? parsed.reason : '';
+    if (Array.isArray(parsed?.findingIds) && parsed.findingIds.length) {
+      return await doTrashSelected(job, await resolvePicks(job, parsed.findingIds.map(String), s), reason);
+    }
+    // Shape queued by v0.1.23 and earlier: resolved (mailbox, id) pairs. Honoured so a job that was
+    // waiting through the deploy runs, but it cannot be re-screened, so new jobs never use it.
+    if (Array.isArray(parsed?.items) && parsed.items.length) {
+      return await doTrashSelected(job, { items: parsed.items as TrashItem[], skipped: [] }, reason);
+    }
   }
 
-  const s = await getSettings(prisma);
   const q = job.query ?? '';
   assertSweepSafe(q, s); // throws UnsafeQueryError -> REFUSED, never reaches GAM
   const r = await runSweep(s, job.domainKey, q, job.id);
-  const out = await readIfExists(r.logPath);
+  const out = await readOutput(r.logPath);
   const { trashed, mailboxes } = parseSweepResult(out);
 
   // Mark what was trashed. Best-effort: the sweep has already done the part that matters.
@@ -235,6 +362,10 @@ async function doSweep(job: {
     throttleKey: `sweep-${job.id}`
   }).catch(() => undefined);
 
+  // Email each affected user (opt-in), from what GAM actually trashed per mailbox.
+  const notified = await notifySweptUsers(s, sweptMailboxCounts(out));
+  const noteUsers = notified ? ` · ${notified} user${notified === 1 ? '' : 's'} emailed` : '';
+
   return {
     exitCode: r.exitCode,
     timedOut: r.timedOut,
@@ -242,8 +373,8 @@ async function doSweep(job: {
     logPath: r.logPath,
     summary:
       r.completed
-        ? `trashed ${trashed} messages across ${mailboxes} mailboxes — ${lab.ok ? (lab.labelled ? `${lab.labelled} marked with the warning label` : 'warning label applied') : lab.detail} — verify queued`
-        : `PARTIAL SWEEP — GAM ${r.timedOut ? 'was killed at the timeout' : `exited ${r.exitCode}`} after trashing ${trashed} messages across ${mailboxes} mailboxes. Mail matching this query may remain. The verify will say what is left.`
+        ? `trashed ${trashed} messages across ${mailboxes} mailboxes — ${lab.ok ? (lab.labelled ? `${lab.labelled} marked with the warning label` : 'warning label applied') : lab.detail} — verify queued${noteUsers}`
+        : `PARTIAL SWEEP — GAM ${r.timedOut ? 'was killed at the timeout' : `exited ${r.exitCode}`} after trashing ${trashed} messages across ${mailboxes} mailboxes. Mail matching this query may remain. The verify will say what is left.${noteUsers}`
   };
 }
 
@@ -252,7 +383,9 @@ async function doVerify(job: {
 }) {
   const s = await getSettings(prisma);
   const r = await runVerify(s, job.domainKey, job.query ?? '', job.id);
-  const rows = parseMessagesCsv(await readIfExists(r.logPath));
+  const text = await readOutput(r.logPath);
+  const bad = r.completed ? messagesOutputReason(text) : null;
+  const rows = parseMessagesCsv(text);
   if (rows.length) {
     await prisma.wardenFinding.createMany({
       data: rows.map((x) => ({ ...x, jobId: job.id })) as never
@@ -261,10 +394,12 @@ async function doVerify(job: {
   /**
    * THREE outcomes, not two. This is the most important distinction in the file.
    *
-   * Zero rows means "nothing survived" ONLY if GAM actually finished. `readIfExists`
-   * returns '' on any read error and `parseMessagesCsv` returns [] for anything under two
-   * lines, so a GAM killed at the scan timeout partway through 1,363 mailboxes produces
-   * exactly the same zero as a genuinely clean sweep.
+   * Zero rows means "nothing survived" ONLY if GAM actually finished AND its output was
+   * readable. `parseMessagesCsv` returns [] for anything under two lines, so a GAM killed at
+   * the scan timeout partway through 1,363 mailboxes produces exactly the same zero as a
+   * genuinely clean sweep — and so does an output file that never arrived. `readOutput`
+   * throws on a read error, and `messagesOutputReason` turns an empty or header-less file
+   * from a "completed" run into INCONCLUSIVE.
    *
    * It used to be `const clean = rows.length === 0`, which printed "CLEAN — nothing
    * remains outside Trash" in green and wrote verified = true to the audit log for a
@@ -274,13 +409,15 @@ async function doVerify(job: {
    *
    * An unknown is not a pass. It alerts, exactly like survivors do.
    */
-  const gamOk = r.completed;
+  // Completion has two parts: GAM reached the last mailbox, AND its output is readable as a
+  // message list. An empty file from a "completed" run fails the second, and is not clean.
+  const gamOk = r.completed && !bad;
   const clean = gamOk && rows.length === 0;
   const unknown = !gamOk;
 
   const op = await prisma.wardenUser.findUnique({ where: { id: job.operatorId } });
   const detail = unknown
-    ? `INCONCLUSIVE — GAM ${r.timedOut ? `was killed at the ${s.scanTimeoutSeconds}s timeout` : `exited ${r.exitCode}`}; ${rows.length} rows parsed before it stopped. This is NOT a clean result.`
+    ? `INCONCLUSIVE — ${bad ? `GAM finished but its output could not be read (${bad})` : `GAM ${r.timedOut ? `was killed at the ${s.scanTimeoutSeconds}s timeout` : `exited ${r.exitCode}`}; ${rows.length} rows parsed before it stopped`}. This is NOT a clean result.`
     : clean
       ? 'clean'
       : `${rows.length} copies survived the sweep`;
@@ -319,10 +456,10 @@ async function doVerify(job: {
   return {
     exitCode: r.exitCode,
     timedOut: r.timedOut,
-    completed: r.completed,
+    completed: gamOk,
     logPath: r.logPath,
     summary: unknown
-      ? `INCONCLUSIVE — verify did not complete (${r.timedOut ? 'timed out' : `exit ${r.exitCode}`}). Re-run it; do not treat this as clean.`
+      ? `INCONCLUSIVE — verify did not complete (${bad ? 'output unreadable' : r.timedOut ? 'timed out' : `exit ${r.exitCode}`}). Re-run it; do not treat this as clean.`
       : clean
         ? 'CLEAN — nothing remains outside Trash'
         : `${rows.length} copies STILL PRESENT outside Trash`
@@ -352,7 +489,10 @@ async function doAccountCheck(job: { id: string; argsJson: string | null; operat
   const logPath = path.join(LOG_DIR, `${job.id}.out`);
   await (await import('node:fs/promises')).writeFile(logPath, blob, 'utf8');
   const flags = flagsFromAccountCheck(blob);
-  const report = parseAccountCheck(blob);
+  const report = parseAccountCheck(blob, {
+    clientIds: new Set(s.oauthWatch.allowClientIds),
+    namePatterns: s.oauthWatch.allowNames
+  });
 
   // Enumerating one named person's filters, delegates, app passwords and OAuth grants is
   // among the most invasive things this console does, and it left no audit trace at all.
@@ -416,19 +556,50 @@ function gamCapture(
   });
 }
 
-async function runOne(): Promise<boolean> {
+/** A SWEEP whose operator may no longer run one. Refused like an unsafe query, with an audit row. */
+export class OperatorNotAuthorisedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OperatorNotAuthorisedError';
+  }
+}
+
+/**
+ * The operator was a RESPONDER or ADMIN when the sweep was queued; is that still true? A sweep
+ * can sit QUEUED behind a 15-minute scan, and disabling the account is the first thing an admin
+ * does to a session they believe stolen. That has to stop the queued sweep, not only the next
+ * login — `currentUser()` gates creation, this gates execution.
+ */
+async function assertOperatorMaySweep(operatorId: string): Promise<void> {
+  const op = await prisma.wardenUser.findUnique({ where: { id: operatorId } });
+  if (!op) throw new OperatorNotAuthorisedError('Sweep refused: the operator account no longer exists.');
+  if (op.disabled) throw new OperatorNotAuthorisedError(`Sweep refused: ${op.email} was disabled after this sweep was queued.`);
+  if (op.role === 'ANALYST') throw new OperatorNotAuthorisedError(`Sweep refused: ${op.email} is now ANALYST (read-only).`);
+}
+
+export async function runOne(): Promise<boolean> {
   const job = await prisma.wardenJob.findFirst({
     where: { status: 'QUEUED' },
     orderBy: { createdAt: 'asc' }
   });
   if (!job) return false;
 
-  await prisma.wardenJob.update({
-    where: { id: job.id },
+  /**
+   * Claim conditionally. `cancelJob` on the job page is atomic on its side (`updateMany` where
+   * QUEUED) and its comment says "if it matched nothing, the worker won the race" — but an
+   * unconditional update here meant the worker could LOSE that race and run anyway: the cancel
+   * lands between the read above and the write, the operator is told "Cancelled before it
+   * started. Nothing reached GAM", and the worker then overwrites CANCELLED with RUNNING and
+   * trashes the mail. One conditional write closes that, and makes a second claimer harmless.
+   */
+  const claimed = await prisma.wardenJob.updateMany({
+    where: { id: job.id, status: 'QUEUED' },
     data: { status: 'RUNNING', startedAt: new Date() }
   });
+  if (claimed.count === 0) return true;
 
   try {
+    if (job.kind === 'SWEEP') await assertOperatorMaySweep(job.operatorId);
     let res: { exitCode: number; timedOut: boolean; completed: boolean; logPath: string; summary: string };
     switch (job.kind) {
       case 'SCOPE': res = await doScope(job); break;
@@ -460,7 +631,8 @@ async function runOne(): Promise<boolean> {
       }
     });
   } catch (e) {
-    const refused = e instanceof UnsafeQueryError || e instanceof DestructiveDisabledError;
+    const refused =
+      e instanceof UnsafeQueryError || e instanceof DestructiveDisabledError || e instanceof OperatorNotAuthorisedError;
     await prisma.wardenJob.update({
       where: { id: job.id },
       data: {

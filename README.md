@@ -27,8 +27,9 @@ use under pressure, with the guard rails that incident showed were needed.
     an inventory of remote-access tools.
   - **KnowBe4:** phish-prone context and real-event push-back.
   - **Public threat feeds:** URLhaus, ThreatFox and OpenPhish.
-  - **Claude triage:** uses the Claude Code CLI with your Claude subscription. No API key is
-    stored.
+  - **Claude triage & assistant:** uses the Claude Code CLI with your Claude subscription (no API
+    key stored). Triages reported mail, and an advisory **Assistant** page can draft a cleanup
+    sweep that still runs through the gated Scope → confirm flow. Always advisory; a human acts.
 
 Everything an operator might want to change is a setting in the console. Secrets are
 encrypted in the database. Mail deletion is switched off until someone with root on the host
@@ -273,6 +274,13 @@ Versions below 1.0 are marked pre-release.
 
 - **Responding to an incident:** see the [incident runbook](docs/RUNBOOK.md) — the order of
   operations for a reported phish, a compromised account, and a risky sign-in.
+- **Using Claude:** the console has an advisory **Assistant** page — ask about an incident and
+  it can draft a cleanup sweep that drops into the normal gated flow for you to run. Warden is
+  also built to be operated and extended with VS Code + Claude Code; see
+  [Running and extending Warden with Claude Code](docs/CLAUDE-CODE.md).
+- **Checking for updates:** the **Updates** page shows when a newer Warden has shipped and the
+  changelog *before* you upgrade. It is opt-in (Settings → Updates) — Warden makes no outbound
+  calls you have not turned on, and it never updates itself.
 - **Upgrade:** `cd Warden && git pull && sudo ./deploy/install.sh`. Your answers, secrets,
   data and settings are kept. Migrations are forward-only, so **snapshot first** outside an
   incident: `sudo -u postgres pg_dump warden > warden-preupgrade.sql` (and a VM snapshot if you

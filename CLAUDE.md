@@ -89,6 +89,18 @@ anything else is `INCOMPLETE`, which closes the sweep gate and never renders gre
 **Silence must mean "checked and clear", never "could not check"** — an inconclusive verify
 emails, exactly as survivors do.
 
+Two more shapes of the same bug, closed 2026-10-14. `run()` resolved before the stdout write
+stream had flushed (only stderr was awaited), so a verify could parse a CSV missing its tail —
+`captureToFiles` now awaits both streams and rejects on a stream error. And an output file that
+was empty or unreadable parsed as zero rows: `readOutput` throws, and `messagesOutputReason`
+makes an empty or header-less file from a completed run INCONCLUSIVE (GAM 7 prints the header
+row even for zero results — a clean verify on the box is a 49-byte file). Same day: the worker's
+job claim is a conditional `updateMany` where QUEUED, so a cancel that lands first stays
+cancelled; a SWEEP re-checks its operator (still enabled, still RESPONDER/ADMIN) at execution;
+the hand-picked path refuses protected findings and reads each trashed id back from Trash; the
+scheduler's lock is a conditional claim; and the AI CLI runs with fixed flags (no tools), an
+empty working directory and a minimal environment.
+
 **A verify must measure the set the sweep actually touched.** `runVerify` omitted
 `protectiveSuffix`, so every responder copy the sweep deliberately spared came back as a
 "survivor" and alerted every time staff used the Phish Alert Button — a verify that cries
