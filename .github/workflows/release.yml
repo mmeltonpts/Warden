@@ -103,7 +103,7 @@ jobs:
         with:
           # Full history + tags so the changelog below can diff against the previous tag.
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: sbom
       - name: Create the GitHub Release
