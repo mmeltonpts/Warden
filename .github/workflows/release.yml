@@ -90,7 +90,7 @@ jobs:
           image: ghcr.io/${{ github.repository_owner }}/warden@${{ steps.build.outputs.digest }}
           format: spdx-json
           output-file: warden-sbom.spdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: warden-sbom.spdx.json
