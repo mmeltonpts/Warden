@@ -2,7 +2,10 @@
  * Theme presets.
  *
  * Token names, geometry and dark-mode discipline are identical to Sentinel and
- * CampusLink, so components copy-paste between all three codebases unedited.
+ * CampusLink, so components copy-paste between all three codebases unedited — with one
+ * caveat since Warden moved to Tailwind v4 (0.1.46): a few class names exist only in v4
+ * (`wrap-break-word`, `outline-hidden`, and bare `shadow` is now `shadow-sm`), so a
+ * component copied INTO a v3 codebase needs those three renamed back.
  * The theme is a setting (Settings → General) and recolours the app without a rebuild.
  *
  * Severity colours (success/danger/warning/info) are deliberately NOT part of the

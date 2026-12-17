@@ -128,7 +128,8 @@
  *  - The mailbox's bulk-closed / person-dismissed flags in the reopen window are judged against this scan for their own
  *    sign-in, and reopened on a finding for any of them (findings are per flag now).
  */
-import { PrismaClient, type Prisma, type WardenRiskFlag } from '@prisma/client';
+import { type Prisma, type WardenRiskFlag } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients, bulkCloseOptions } from '../src/lib/settings';
 import { sendMessage, render, getBrand, type MailResult, type Message } from '../src/lib/mailer';
 import { accountScan, type AccountScanResult } from '../src/lib/gam-mailbox';
@@ -166,7 +167,7 @@ import { districtKeysNow } from '../src/lib/key-watch-state';
 import type { DistrictKey } from '../src/lib/key-watch';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** WardenSetting key holding the ids of flags whose FOUND / could-not-check email has not been sent. */
 export const NOTICE_PENDING_KEY = 'flagscan_notice_pending';

@@ -14,9 +14,9 @@ generator client {
   provider = "prisma-client-js"
 }
 
+// The connection string is in prisma.config.ts (CLI) and src/lib/prisma-client.ts (app), Prisma 7.
 datasource db {
   provider = "postgresql"
-  url      = env("DATABASE_URL")
 }
 
 // ─── people ──────────────────────────────────────────────────────────────────

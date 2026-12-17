@@ -26,11 +26,11 @@ export const SESSION_IDLE_MS = 12 * 3600_000;
 export const SESSION_TOUCH_MS = 5 * 60_000;
 
 /**
- * Request header carrying the pathname, stamped by middleware.ts on every request it sees
+ * Request header carrying the pathname, stamped by proxy.ts on every request it sees
  * (overwriting anything the client sent). Server components cannot otherwise tell which page
  * they are rendering, and currentUser needs to, to let a forced password change through.
- * Must equal middleware.ts's PATH_HEADER — the middleware runs on the edge and cannot import
- * this file; auth.test.ts pins the two together.
+ * Must equal proxy.ts's PATH_HEADER — the proxy does not import app modules (it ran on the edge
+ * before Next 16); auth.test.ts pins the two together.
  */
 export const REQUEST_PATH_HEADER = 'x-warden-path';
 
@@ -235,7 +235,7 @@ export function mustChangeGate(path: string | null): 'allow' | 'deny' | 'redirec
 /**
  * The signed-in user, or null. Every page, server action and route handler calls this (the
  * layout included), which is why the idle timeout and the forced password change live here:
- * the middleware runs on the edge and cannot read the database.
+ * the proxy (src/proxy.ts) runs ahead of every request and does not read the database.
  */
 export async function currentUser() {
   const jar = await cookies();

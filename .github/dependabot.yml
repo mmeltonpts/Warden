@@ -11,6 +11,19 @@ updates:
         dependency-type: production
       dev:
         dependency-type: development
+    ignore:
+      # The Node type definitions follow the Node that runs Warden (22: deploy/install.sh
+      # NODE_MAJOR and the Dockerfile base image). Newer types would let code use APIs the
+      # runtime does not have. Remove this when the runtime moves to a newer Node major.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # TypeScript 7 (the native compiler) has no JavaScript API, and the GAM launch guard test
+      # parses source with it. Tried at 0.1.47: everything passes with @typescript/typescript6 for
+      # the API, but that package's own TypeScript 6 takes node_modules/.bin/tsc, so CI's
+      # `npx tsc` would keep checking with 6 while package.json says 7. Remove this when the
+      # guard moves to TypeScript 7's own API.
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: "/"
     schedule:

@@ -27,7 +27,7 @@
 import { createHash, X509Certificate } from 'node:crypto';
 import { CERT_WARN_DAYS, errCode, nginxCertPath, POSTURE_MAX_READ_BYTES } from './posture';
 
-/** Where the certificate downloads from. Public: the middleware lets an unauthenticated GET reach it. */
+/** Where the certificate downloads from. Public: the proxy (src/proxy.ts) lets an unauthenticated GET reach it. */
 export const TLS_CERT_DOWNLOAD_PATH = '/api/tls/certificate';
 /** The largest certificate file served. A certificate chain is a few KB; anything bigger is not one. */
 export const TLS_CERT_MAX_BYTES = 256 * 1024;

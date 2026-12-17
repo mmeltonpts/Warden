@@ -2654,6 +2654,14 @@ CA's root.
 
 ## When something will not run
 
+- **A database error: `(code: ECONNREFUSED)`, or `Can't reach database server … (code: P1001)`** — in the
+  journal (`sudo journalctl -u warden-web -u warden-loginscan --since -1h`), a job's error or a script run by hand.
+  PostgreSQL is not accepting connections: `sudo systemctl status postgresql`, and start it if it is down (Docker:
+  `docker compose ps db`). The console cannot record a failure it cannot write, so the outside heartbeat or a blank
+  page is usually the first sign. `timeout exceeded when trying to connect` means the database is up but all 10 of
+  the process's connections were busy for 10 seconds, usually one stuck query: restart the unit if it repeats.
+  Since 0.1.47 every database error names its code; a `P` code is Prisma's own (look it up in Prisma's error
+  reference).
 - **"Sweep refused: scopes on sender only"** — add a subject, a quoted lure phrase, or a
   message id; or use *Pick exact messages* instead.
 - **"Destructive operations are disabled"** — sweeps need `WARDEN_ALLOW_DESTRUCTIVE=1` in the

@@ -7,7 +7,7 @@
  * block the event loop with spawnSync). The run ledger is in the database, which this check already needs for the
  * GAM path: a run that cannot be recorded is not started, and the check FAILS saying so.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { assertGamPath } from '../src/lib/gam';
 import { gamRaw, stderrTail, type GamRawResult } from '../src/lib/gam-read';
@@ -15,7 +15,7 @@ import { errText } from '../src/lib/errors';
 import { currentDestructiveGate } from '../src/lib/app-env';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** `gam version` prints and exits at once. */
 export const VERSION_TIMEOUT_MS = 30_000;

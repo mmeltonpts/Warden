@@ -23,11 +23,11 @@
  * warning and return "no rows fetched" or a count, which the scheduler recorded as a success, so a
  * feed could be dead for weeks while the hunt quietly matched against a stale table.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { errText } from '../src/lib/errors';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 interface Row {
   source: string;

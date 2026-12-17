@@ -5,11 +5,11 @@
  * Password is generated, shown ONCE, and never stored in plaintext.
  *   sudo -u warden npx tsx scripts/seed-admin.ts you@your-domain.org
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 async function main() {
   const email = (process.argv[2] ?? '').trim().toLowerCase();

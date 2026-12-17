@@ -1,78 +1,184 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/*
+ * Warden design system (Tailwind CSS v4; the theme lives here since 0.1.46, not in tailwind.config.ts).
+ *
+ * Permanent dark mode, no light theme. Elevation through background lightness only;
+ * no shadows. Same token names as Sentinel and CampusLink so components copy-paste
+ * between the three codebases unedited — see src/core/themes.ts.
+ *
+ * Every colour resolves through a CSS variable holding space-separated RGB channels,
+ * so `THEME=campuslink` recolours the app at runtime without a rebuild, and opacity
+ * modifiers like `bg-surface/50` still work.
+ *
+ * The accent here is deliberately calm slate rather than a brand red. In this app the
+ * loud colour is `danger`, reserved for an action about to touch every mailbox in the
+ * district. If the accent shouted too, that distinction would be lost.
+ *
+ * source(".."): scan src/ for class names, as the v3 `content` glob did — not the whole
+ * install directory, where a stray file could put a class-shaped string into the CSS.
+ */
+@import 'tailwindcss' source('..');
 
-:root {
-  color-scheme: dark;
+@custom-variant dark (&:is(.dark *));
+
+@theme {
+  --color-bg-nav: rgb(var(--bg-nav));
+  --color-bg-base: rgb(var(--bg-base));
+  --color-bg-surface: rgb(var(--bg-surface));
+  --color-bg-elevated: rgb(var(--bg-elevated));
+
+  --color-border: rgb(var(--border));
+
+  --color-text-primary: rgb(var(--text-primary));
+  --color-text-muted: rgb(var(--text-muted));
+
+  --color-accent: rgb(var(--accent));
+  --color-accent-hover: rgb(var(--accent-hover));
+  --color-success: rgb(var(--success));
+  --color-danger: rgb(var(--danger));
+  --color-warning: rgb(var(--warning));
+  --color-info: rgb(var(--info));
+
+  /* CampusLink aliases so ported components keep rendering. */
+  --color-surface: rgb(var(--bg-base));
+  --color-surface-elevated: rgb(var(--bg-surface));
+  --color-surface-muted: rgb(var(--bg-elevated));
+  --color-primary: rgb(var(--accent));
+  --color-primary-foreground: #ffffff;
+
+  /*
+   * Until 0.1.46 this read `var(--font-sans), Inter, …` with --font-sans defined nowhere. An undefined
+   * variable makes the whole declaration invalid, so the console rendered in the browser's default
+   * serif (Times New Roman) instead of this stack.
+   */
+  --font-sans: Inter, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Bare `rounded` stays 6px, as in v3 (borderRadius.DEFAULT). */
+  --radius: 0.375rem;
 }
 
-html,
-body {
-  background: rgb(var(--bg-base));
-  color: rgb(var(--text-primary));
-  min-height: 100%;
-}
+/* Base styles. In @layer base so every utility class still overrides them, as in v3: an unlayered
+   rule would beat every utility in v4 (links would lose their colours, pills their borders). */
+@layer base {
+  /* v4's default border colour is currentColor; v3's was a fixed grey. The `*` rule below sets the
+     token for elements; this covers the pseudo-elements. */
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
 
-/* Border token applies to every default border, matching CampusLink and Sentinel. */
-* {
-  border-color: rgb(var(--border));
-}
+  /* v3 placeholder colour (v4 uses the text colour at 50%). */
+  input::placeholder,
+  textarea::placeholder {
+    opacity: 1;
+    color: #9ca3af;
+  }
 
-a { color: inherit; text-decoration: none; }
-button { cursor: pointer; }
-::selection { background: rgb(var(--accent) / 0.35); }
+  :root {
+    color-scheme: dark;
+  }
 
-/* Thin scrollbars — a 1,360-row mailbox table is a primary surface here. */
-* { scrollbar-width: thin; scrollbar-color: rgb(var(--bg-elevated)) transparent; }
-*::-webkit-scrollbar { width: 10px; height: 10px; }
-*::-webkit-scrollbar-thumb { background: rgb(var(--bg-elevated)); border-radius: 6px; }
+  html,
+  body {
+    background: rgb(var(--bg-base));
+    color: rgb(var(--text-primary));
+    min-height: 100%;
+  }
 
-@layer components {
-  /* ── Status pills — ported from CampusLink's Pill primitive ───────────── */
-  .pill {
-    @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium;
-  }
-  .pill-critical {
-    background: rgb(var(--danger) / 0.15);
-    color: rgb(var(--danger));
-    border-color: rgb(var(--danger) / 0.4);
-  }
-  .pill-high {
-    background: rgb(var(--warning) / 0.15);
-    color: rgb(var(--warning));
-    border-color: rgb(var(--warning) / 0.35);
-  }
-  .pill-medium {
-    background: rgb(var(--info) / 0.15);
-    color: rgb(var(--info));
-    border-color: rgb(var(--info) / 0.3);
-  }
-  .pill-ok {
-    background: rgb(var(--success) / 0.12);
-    color: rgb(var(--success));
-    border-color: rgb(var(--success) / 0.3);
-  }
-  .pill-muted {
-    background: rgb(var(--bg-elevated));
-    color: rgb(var(--text-muted));
+  /* Border token applies to every default border, matching CampusLink and Sentinel. */
+  * {
     border-color: rgb(var(--border));
   }
 
-  .card {
-    @apply rounded border bg-bg-surface p-4;
+  a {
+    color: inherit;
+    text-decoration: none;
   }
-  .btn {
-    @apply inline-flex items-center gap-2 rounded border px-3 py-1.5 text-sm font-medium
-           transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  button {
+    cursor: pointer;
+  }
+  ::selection {
+    background: rgb(var(--accent) / 0.35);
+  }
+
+  /* Thin scrollbars — a 1,360-row mailbox table is a primary surface here. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--bg-elevated)) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-thumb {
     background: rgb(var(--bg-elevated));
+    border-radius: 6px;
   }
-  .btn:hover:not(:disabled) { background: rgb(var(--accent) / 0.2); }
-  .btn-primary {
-    background: rgb(var(--accent));
-    color: #fff;
-    border-color: rgb(var(--accent));
+}
+
+/* Component classes are v4 @utility blocks, so they still take variants and can be combined with utilities. */
+
+@utility pill {
+  /* ── Status pills — ported from CampusLink's Pill primitive ───────────── */
+  @apply inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium;
+}
+
+@utility pill-critical {
+  background: rgb(var(--danger) / 0.15);
+  color: rgb(var(--danger));
+  border-color: rgb(var(--danger) / 0.4);
+}
+
+@utility pill-high {
+  background: rgb(var(--warning) / 0.15);
+  color: rgb(var(--warning));
+  border-color: rgb(var(--warning) / 0.35);
+}
+
+@utility pill-medium {
+  background: rgb(var(--info) / 0.15);
+  color: rgb(var(--info));
+  border-color: rgb(var(--info) / 0.3);
+}
+
+@utility pill-ok {
+  background: rgb(var(--success) / 0.12);
+  color: rgb(var(--success));
+  border-color: rgb(var(--success) / 0.3);
+}
+
+@utility pill-muted {
+  background: rgb(var(--bg-elevated));
+  color: rgb(var(--text-muted));
+  border-color: rgb(var(--border));
+}
+
+@utility card {
+  @apply rounded border bg-bg-surface p-4;
+}
+
+@utility btn {
+  @apply inline-flex items-center gap-2 rounded border px-3 py-1.5 text-sm font-medium
+           transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  background: rgb(var(--bg-elevated));
+  &:hover:not(:disabled) {
+    background: rgb(var(--accent) / 0.2);
   }
-  .btn-primary:hover:not(:disabled) { background: rgb(var(--accent-hover)); }
+}
+
+@utility btn-primary {
+  background: rgb(var(--accent));
+  color: #fff;
+  border-color: rgb(var(--accent));
+  &:hover:not(:disabled) {
+    background: rgb(var(--accent-hover));
+  }
+}
+
+@utility btn-danger {
   /*
    * SOLID red fills exactly one button in this application: the one that trashes mail
    * across a domain. Nothing else may use it.
@@ -87,22 +193,32 @@ button { cursor: pointer; }
    * button surface. Same semantic family, unmistakably not the same weight, and it does
    * not rely on the operator noticing a shade.
    */
-  .btn-danger {
-    background: rgb(var(--danger));
-    color: #fff;
-    border-color: rgb(var(--danger));
-    @apply px-4 py-2 text-base font-semibold;
+  background: rgb(var(--danger));
+  color: #fff;
+  border-color: rgb(var(--danger));
+  @apply px-4 py-2 text-base font-semibold;
+  &:hover:not(:disabled) {
+    background: rgb(var(--danger) / 0.85);
   }
-  .btn-danger:hover:not(:disabled) { background: rgb(var(--danger) / 0.85); }
+}
 
-  .btn-verdict {
-    background: rgb(var(--bg-elevated));
-    color: rgb(var(--danger));
-    border-color: rgb(var(--danger) / 0.5);
+@utility btn-verdict {
+  background: rgb(var(--bg-elevated));
+  color: rgb(var(--danger));
+  border-color: rgb(var(--danger) / 0.5);
+  &:hover:not(:disabled) {
+    background: rgb(var(--danger) / 0.12);
   }
-  .btn-verdict:hover:not(:disabled) { background: rgb(var(--danger) / 0.12); }
+}
 
-  .th { @apply px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-text-muted; }
-  .td { @apply px-3 py-2 align-top text-sm; }
-  .mono { @apply font-mono text-xs; }
+@utility th {
+  @apply px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-text-muted;
+}
+
+@utility td {
+  @apply px-3 py-2 align-top text-sm;
+}
+
+@utility mono {
+  @apply font-mono text-xs;
 }

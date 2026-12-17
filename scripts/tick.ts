@@ -46,7 +46,7 @@
  * further job starts and runGam launches no further GAM (a run whose start row was being written ends "not started"),
  * and gamRunsSettled waits until no run is in flight, not only the runs of the moment.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients, type WardenSettings } from '../src/lib/settings';
 import { sendMessage, reportsQuietNotice } from '../src/lib/mailer';
 import { shouldAlertQuiet } from '../src/lib/reports';
@@ -62,7 +62,7 @@ import { withGamContext } from '../src/lib/gam-context';
 import { abortAllGamRuns, gamRunsSettled } from '../src/lib/gam-exec';
 import { prisma as ledgerDb } from '../src/lib/db';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 const FORCE = process.argv.includes('--force');
 const ONLY = (() => {

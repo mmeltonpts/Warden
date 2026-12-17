@@ -63,6 +63,16 @@ export function errText(e: unknown, max = 300): string {
     }
     if (!s) s = Object.prototype.toString.call(e);
 
+    // A code the text does not already show is often the only clue. Prisma 7 reports a
+    // database that refuses on `localhost` (both ::1 and 127.0.0.1, so Node raises an
+    // AggregateError with no message) as "Invalid `…` invocation:" and nothing after it; only
+    // `code: ECONNREFUSED` says the database is down. Node's own socket errors already carry
+    // the code in the message, so they are unchanged.
+    const code = peek(e, 'code');
+    if (typeof code === 'string' && code && code.length <= 40 && !s.includes(code)) {
+      s = `${s.trimEnd()} (code: ${code})`;
+    }
+
     // `cause` usually carries the actionable detail: fetch rejects with a bare
     // "fetch failed" and hides ECONNREFUSED underneath it.
     const cause = peek(e, 'cause');

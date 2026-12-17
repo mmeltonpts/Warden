@@ -395,7 +395,7 @@ export default async function AlertsPage({
                           {fmtTs(a.createTime)}
                         </span>
                       </div>
-                      {a.subject && (<Link href={`/alerts/${a.alertId}`} className="mt-1 block break-words text-sm underline-offset-2 hover:underline">{a.subject}</Link>)}
+                      {a.subject && (<Link href={`/alerts/${a.alertId}`} className="mt-1 block wrap-break-word text-sm underline-offset-2 hover:underline">{a.subject}</Link>)}
                       <div className="mono mt-1 break-all text-xs text-text-muted">
                         {a.fromHeader && <>from {a.fromHeader} &middot; </>}
                         {a.recipient && <>to {a.recipient}</>}

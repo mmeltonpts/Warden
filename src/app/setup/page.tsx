@@ -654,7 +654,7 @@ export default async function SetupPage({
                   </div>
                 ))}
                 {checks.every((c) => c.ok) && (
-                  <a href={href(nextStep(step))} className="btn btn-primary mt-2 inline-flex text-xs">Continue</a>
+                  <a href={href(nextStep(step))} className="btn btn-primary inline-flex text-xs">Continue</a>
                 )}
               </div>
             )}

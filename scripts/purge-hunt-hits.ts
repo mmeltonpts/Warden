@@ -27,9 +27,9 @@
  *
  * DRY BY DEFAULT. Nothing is deleted without --commit.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 function arg(name: string): string | null {
   const i = process.argv.indexOf(name);

@@ -32,7 +32,8 @@
  * printed the CSV header and no rows is "no alerts". It used to resolve with whatever stdout held
  * and call an empty read "no alerts returned" — a green status over an ingest that had stopped.
  */
-import { PrismaClient, WardenAlertState } from '@prisma/client';
+import { WardenAlertState } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { spareConfirmed } from '../src/lib/triage-guards';
 import { getSettings } from '../src/lib/settings';
 import { GAM_NO_ENTITIES_FOUND } from '../src/lib/gam';
@@ -44,7 +45,7 @@ import { extractPayloadHosts, extractPayloadUrls, dedupeKey, parseReportBody } f
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** Alert types that also belong in the human triage queue as reports. */
 const REPORT_TYPES = ['User reported phishing', 'User reported spam spike'];

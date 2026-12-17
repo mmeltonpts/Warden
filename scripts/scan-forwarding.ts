@@ -28,7 +28,8 @@
  * Run manually:  sudo -u warden npx tsx scripts/scan-forwarding.ts
  */
 import { createHash } from 'node:crypto';
-import { PrismaClient, WardenRiskState } from '@prisma/client';
+import { WardenRiskState } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { spareConfirmed } from '../src/lib/triage-guards';
 import {
@@ -56,7 +57,7 @@ import {
 import { reopenBulkClosed } from '../src/lib/bulk-reopen';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** WardenSetting key holding the ids of items whose digest email has not gone yet. */
 export const NOTICE_PENDING_KEY = 'forwardwatch_notice_pending';

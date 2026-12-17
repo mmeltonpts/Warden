@@ -21,8 +21,9 @@ file district data, credentials, or live indicators in an issue or PR.
 - **A host gate found where the application can write it closes the gate.** Every unit loads
   `/opt/warden/.env` with `EnvironmentFile=`, which systemd lets override the drop-in's
   `Environment=`, `next start` also loads `.env.local`, `.env.production` and
-  `.env.production.local` for any name the unit leaves unset, and Prisma Client loads `.env` and
-  `prisma/.env` the same way. Those files belong to the `warden` user — and so to anything that
+  `.env.production.local` for any name the unit leaves unset, and a script run by hand loads `.env`
+  the same way (Prisma Client did that itself, `prisma/.env` included, until Prisma 7 in 0.1.47;
+  `prisma/.env` is still checked). Those files belong to the `warden` user — and so to anything that
   runs as it, the deploy agent included. So `WARDEN_ALLOW_DESTRUCTIVE` or any `WARDEN_SWEEP_*`
   assigned in any of them — `NAME=` or the `NAME: value` form dotenv also accepts — refuses every
   sweep, query or hand-picked, with a message saying to move it to the root-owned drop-in; a raised
@@ -347,10 +348,11 @@ it never gates a sweep.
   bundler) are not present in the running app. The Prisma CLI is kept as a production
   dependency on purpose — `prisma migrate deploy` runs at container start and on every host
   deploy — but it is a command-line tool invoked at startup, never imported by the web server,
-  so its advisories are not reachable from a request.
-- Known accepted items: Next.js bundles a `postcss` flagged for build-time source-map/stringify
-  issues; Warden processes only first-party CSS at build, so it is not attacker-reachable at
-  runtime. It clears when Next ships the patched transitive version.
+  so its advisories are not reachable from a request. Prisma 7.10.1 pins `effect` 3.20.0 exactly
+  (a ReDoS advisory, fixed in 3.22.1); `package.json` `overrides` lifts it to a patched 3.x for the
+  CLI's config loader only. Remove the override once Prisma ships the fix.
+- `npm audit` reported no known advisories at 0.1.47. (The `postcss` Next.js bundled until
+  Next 16 is gone with 0.1.45.)
 
 ## Supported versions
 The latest tagged release. Older tags do not receive backports.

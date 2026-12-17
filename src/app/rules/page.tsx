@@ -100,7 +100,7 @@ export default async function RulesPage({ searchParams }: { searchParams: Promis
                 </span>
               </div>
               {r.rationale && <p className="text-sm text-text-muted">{r.rationale}</p>}
-              <pre className="max-h-[34rem] overflow-auto whitespace-pre-wrap rounded border bg-bg-elevated p-4 font-mono text-[13px] leading-6">{r.spec}</pre>
+              <pre className="max-h-136 overflow-auto whitespace-pre-wrap rounded border bg-bg-elevated p-4 font-mono text-[13px] leading-6">{r.spec}</pre>
               <div className="flex flex-wrap gap-1.5">
                 {r.state !== 'APPLIED' && (
                   <form action={setState}><input type="hidden" name="id" value={r.id} /><input type="hidden" name="state" value="APPLIED" />

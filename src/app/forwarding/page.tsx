@@ -375,7 +375,7 @@ export default async function ForwardingPage({
           {outcome.lines.length > 0 && (
             <ul className="space-y-0.5 text-xs text-text-muted">
               {outcome.lines.map((l, i) => (
-                <li key={i} className="break-words">&bull; {l}</li>
+                <li key={i} className="wrap-break-word">&bull; {l}</li>
               ))}
             </ul>
           )}

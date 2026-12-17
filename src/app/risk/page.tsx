@@ -1986,7 +1986,7 @@ export default async function RiskPage({
           {!idParam && (() => {
             const accounts = new Set(flags.map((f) => f.mailbox)).size;
             return (
-              <form action={investigateAll} className="mb-2 flex flex-wrap items-center gap-2">
+              <form action={investigateAll} className="flex flex-wrap items-center gap-2">
                 <ViewFields v={view} />
                 <PendingButton className="btn btn-primary text-xs" pending="Queuing…">
                   Investigate all {accounts} account{accounts === 1 ? '' : 's'} in this view

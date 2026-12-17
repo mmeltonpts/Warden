@@ -199,7 +199,7 @@ export default async function AlertDetail({
           <h1 className="flex items-center gap-1.5 text-lg font-semibold">{alert.type} <HelpTip id="page.alert" /></h1>
           <span className="pill pill-muted">{alert.state.replace(/_/g, ' ').toLowerCase()}</span>
         </div>
-        {alert.subject && <p className="break-words text-sm">{alert.subject}</p>}
+        {alert.subject && <p className="wrap-break-word text-sm">{alert.subject}</p>}
       </header>
 
       {alert.ipClass && (
@@ -339,7 +339,7 @@ export default async function AlertDetail({
           )}
         </div>
         {report?.bodyText ? (
-          <pre className="mono max-h-[40rem] overflow-auto whitespace-pre-wrap rounded bg-bg-elevated p-3 text-xs leading-relaxed">
+          <pre className="mono max-h-160 overflow-auto whitespace-pre-wrap rounded bg-bg-elevated p-3 text-xs leading-relaxed">
             {report.bodyText}
           </pre>
         ) : alert.bodySnippet ? (

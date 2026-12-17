@@ -231,7 +231,7 @@ export default async function AuditPage({
                     </div>
                   )}
                 </td>
-                <td className="td text-xs text-text-muted break-words">{r.detail}</td>
+                <td className="td text-xs text-text-muted wrap-break-word">{r.detail}</td>
               </tr>
             ))}
           </tbody>

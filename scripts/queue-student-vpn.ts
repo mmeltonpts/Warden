@@ -12,7 +12,7 @@
  * Depends on student sign-in scanning being on (Sign-in risk tab), which is what stores
  * student login events in the first place.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { gamRaw, type GamRawResult } from '../src/lib/gam-read';
 import { isGamShapeRefused } from '../src/lib/gam-target';
@@ -21,7 +21,7 @@ import { runByHand } from './cli-context';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
 import { parseBuildingMap, buildingAdminFor, duringSchoolHours } from '../src/lib/verify';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** One student's directory read: GAM is stopped after this long. */
 export const DIRECTORY_READ_TIMEOUT_MS = 30_000;

@@ -38,6 +38,7 @@ import { once } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { runGam, type GamRunResult } from '../src/lib/gam-exec';
 import { gamShapeReason, gamTarget, gamTargetSummary, GAM_KNOWN_SHAPES, type GamTarget } from '../src/lib/gam-target';
@@ -276,7 +277,7 @@ if (/(^|[\\/])scripts[\\/]gam(\.ts)?$/.test(process.argv[1] ?? '')) {
   } else if (parsed.kind === 'shapes') {
     console.log(shapesText());
   } else {
-    const db = new PrismaClient();
+    const db = newPrisma();
     // Ctrl-C, a closed session, a kill: stop GAM and let the run write its end row, THEN exit (see the header). A
     // second signal while that is happening exits at once.
     const stop = new AbortController();

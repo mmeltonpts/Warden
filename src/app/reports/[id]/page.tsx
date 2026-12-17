@@ -368,7 +368,7 @@ export default async function ReportDetail({
         <div className="text-sm font-medium">The reported message</div>
         {report.bodyText ? (
           <>
-            <pre className="mono max-h-[36rem] overflow-auto whitespace-pre-wrap rounded bg-bg-elevated p-3 text-xs leading-relaxed">
+            <pre className="mono max-h-144 overflow-auto whitespace-pre-wrap rounded bg-bg-elevated p-3 text-xs leading-relaxed">
               {report.bodyText}
             </pre>
             {report.bodyText.length >= 64_000 && (

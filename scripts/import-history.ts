@@ -48,10 +48,10 @@
  *
  * Read-only against Google. Writes only to Warden's own tables.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { readFileSync } from 'node:fs';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 interface HistoryFile {
   incidents?: Array<{

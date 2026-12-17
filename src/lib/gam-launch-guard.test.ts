@@ -30,6 +30,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { readFileSync, readdirSync, statSync, existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
+// The TypeScript 6 compiler API. TypeScript 7 has none, which is why Warden stays on 6 for now
+// (README, 0.1.47; .github/dependabot.yml).
 import ts from 'typescript';
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -436,7 +438,8 @@ describe('the GAM run ledger is append-only', () => {
     expect(scan(/\bwardenGamRun(?:End)?\s*\.\s*(?:update|updateMany|upsert)\b/g, () => true)).toEqual([]);
     expect(scan(/\bwardenGamRun(?:End)?\s*\[\s*['"`](?:update|updateMany|upsert)['"`]\s*\]/g, () => true)).toEqual([]);
     expect(scan(/\b(?:UPDATE|INSERT\s+INTO\s+\S+\s+ON\s+CONFLICT[^;]*DO\s+UPDATE)\s+"?WardenGamRun(?:End)?"?/gi, () => true)).toEqual([]);
-  });
+    // Parses every file in src/ and scripts/ (~4 s), close to the 5 s default; slower CI runners flaked.
+  }, 30_000);
 
   it('rows are deleted only by the retention prune', () => {
     expect(scan(/\bwardenGamRun(?:End)?\s*\.\s*(?:delete|deleteMany)\b/g, (f) => f !== 'src/lib/retention.ts' && !/\.test\.ts$/.test(f))).toEqual([]);

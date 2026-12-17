@@ -14,7 +14,7 @@
  *
  * Read-only against Google. Release and deny stay in the Admin console — there is no API.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { getSettings } from '../src/lib/settings';
@@ -26,7 +26,7 @@ import { sendWithPending } from '../src/lib/notice';
 import { errText } from '../src/lib/errors';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 const CURSOR = 'quarantine_cursor';
 const OVERLAP_MIN = 45;
 const MAX_WINDOW_H = 6;

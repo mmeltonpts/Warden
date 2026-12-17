@@ -69,7 +69,7 @@ describe('one-time secret handoff', () => {
     expect(takeOnce(a, ADMIN)).toBe('alpha');
   });
 
-  it.each([undefined, null, '', 'not-a-real-token'])('returns null for %p', (bad) => {
+  it.each([undefined, null, '', 'not-a-real-token'])('returns null for %s', (bad) => {
     expect(takeOnce(bad, ADMIN)).toBeNull();
   });
 

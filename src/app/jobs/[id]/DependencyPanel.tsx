@@ -102,7 +102,7 @@ export function DependencyPanel({
               <li key={i} className="rounded border p-2" style={{ borderColor: 'rgb(var(--danger) / 0.35)' }}>
                 <div>{d.line}</div>
                 {d.detail.map((x, j) => (
-                  <div key={j} className="mono mt-0.5 break-words text-xs text-text-muted">{x}</div>
+                  <div key={j} className="mono mt-0.5 wrap-break-word text-xs text-text-muted">{x}</div>
                 ))}
               </li>
             ))}
@@ -124,7 +124,7 @@ export function DependencyPanel({
               <li key={i}>
                 <span className="text-text-muted">&#10003;</span> {r.line}
                 {r.detail.map((x, j) => (
-                  <div key={j} className="mono ml-4 break-words text-xs text-text-muted">{x}</div>
+                  <div key={j} className="mono ml-4 wrap-break-word text-xs text-text-muted">{x}</div>
                 ))}
               </li>
             ))}

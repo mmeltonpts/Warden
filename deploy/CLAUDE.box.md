@@ -70,7 +70,7 @@ sends it.
 interactive session — excluding the files named under "Never read" below.
 
 **6. In an interactive session only, when the operator asks for it by name:** read logs,
-run `npm run typecheck`, `npm run lint`, `npm run test`, and `npx tsc --noEmit`. These
+run `npm run typecheck`, `npm run test`, and `npx tsc --noEmit`. These
 read and report. They do not touch mail, the database, or the service.
 
 That is the list. Advisory output and read-only inspection. Nothing on it changes the

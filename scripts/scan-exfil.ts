@@ -14,7 +14,7 @@
  *
  * Run manually:  sudo -u warden npx tsx scripts/scan-exfil.ts
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { assertGamPath } from '../src/lib/gam';
 import { gamRead } from '../src/lib/gam-read';
@@ -25,7 +25,7 @@ import { sendWithPending } from '../src/lib/notice';
 import { reopenBulkClosed } from '../src/lib/bulk-reopen';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** How long a mailbox whose sign-in flag was closed in bulk stays an exfil suspect (by the flag's reviewedAt). */
 export const BULK_CLOSED_SUSPECT_DAYS = 30;

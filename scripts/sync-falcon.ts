@@ -6,7 +6,7 @@
  * Read-only against Falcon. Incremental on updated_timestamp, so status changes made in the
  * Falcon console (closed, in progress) flow back here too.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { falconClient } from '../src/lib/crowdstrike';
 import { toEdrRow, severityRank, isRmmAbuse, userAtAlert, usualUser, type FalconAlertRaw, type EdrRow } from '../src/lib/falcon-alerts';
@@ -15,7 +15,7 @@ import { sendWithPending } from '../src/lib/notice';
 import { errText } from '../src/lib/errors';
 import { refreshToolSnapshot } from '../src/lib/remote-tools-sync';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 const CURSOR = 'falcon_cursor';
 const OVERLAP_MIN = 10;
 

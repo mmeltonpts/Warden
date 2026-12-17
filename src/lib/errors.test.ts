@@ -14,6 +14,18 @@ describe('errText', () => {
     expect(errText({ code: 'ETIMEDOUT' })).toContain('ETIMEDOUT');
   });
 
+  it('adds a code the text does not show (Prisma 7, database refused on localhost)', () => {
+    // What Prisma 7 actually throws when `localhost` refuses on both ::1 and 127.0.0.1.
+    const e = Object.assign(new Error('\nInvalid `prisma.wardenSetting.findUnique()` invocation:\n\n\n'), {
+      code: 'ECONNREFUSED'
+    });
+    expect(errText(e)).toBe('\nInvalid `prisma.wardenSetting.findUnique()` invocation: (code: ECONNREFUSED)');
+    expect(errText(Object.assign(new Error('relation missing'), { code: 'P2021' }))).toBe('relation missing (code: P2021)');
+    // Node's socket errors already name the code; nothing is repeated.
+    const sock = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' });
+    expect(errText(sock)).toBe('connect ECONNREFUSED 127.0.0.1:5432');
+  });
+
   it.each([
     ['a string', 'boom', 'boom'],
     ['null', null, 'null'],

@@ -170,7 +170,7 @@ export function AlertSound() {
       {checkFailed && (
         <div
           role="status"
-          className="fixed bottom-16 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded border p-2 text-xs shadow"
+          className="fixed bottom-16 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded border p-2 text-xs shadow-sm"
           style={{ background: 'rgb(var(--warning) / 0.9)', color: '#000' }}
         >
           Could not check for critical alerts on the last try — the sound cannot fire until a check
@@ -206,7 +206,7 @@ export function AlertSound() {
           save(MUTE_KEY, m);
         }}
         title={muted ? 'Alert sound is muted in this browser — click to unmute' : 'Alert sound is on — click to mute in this browser'}
-        className="fixed bottom-4 right-4 z-40 rounded-full border bg-bg-elevated p-2 text-text-muted shadow"
+        className="fixed bottom-4 right-4 z-40 rounded-full border bg-bg-elevated p-2 text-text-muted shadow-sm"
       >
         {muted ? <VolumeX size={16} /> : <Volume2 size={16} />}
       </button>

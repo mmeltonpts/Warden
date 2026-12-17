@@ -30,7 +30,8 @@
  * Measure first:  sudo -u warden npx tsx scripts/scan-exports.ts --dry-run [--days N]
  *                 (pulls, classifies and PRINTS — writes nothing, emails nobody, suspends nobody)
  */
-import { PrismaClient, WardenRiskState } from '@prisma/client';
+import { WardenRiskState } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients, type WardenSettings } from '../src/lib/settings';
 import { gamRead } from '../src/lib/gam-read';
 import { systemctl } from '../src/lib/systemctl';
@@ -50,7 +51,7 @@ import { appEnvSnapshot } from '../src/lib/app-env';
 import type { AppEnvSnapshot } from '../src/lib/host-gate';
 import { runByHand, withoutAsFlag } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 const OPERATOR = 'warden-export-watch';
 const SCHEDULER_UNIT = 'warden-loginscan.service';
 

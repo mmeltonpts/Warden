@@ -45,7 +45,7 @@
  *           email. Writes nothing, moves no cursor, emails nobody; works with the watch switched off.
  *           If any day cannot be read, it says INCOMPLETE and prints no counts.)
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { gamRead } from '../src/lib/gam-read';
 import {
@@ -64,7 +64,7 @@ import { setAsideEvent, setAsideKeyIdSet } from '../src/lib/key-watch';
 import { districtKeysNow } from '../src/lib/key-watch-state';
 import { runByHand, withoutAsFlag } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 const CURSOR = 'oauth_grants_cursor';
 
 /**

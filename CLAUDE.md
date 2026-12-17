@@ -61,8 +61,8 @@ overrides the drop-in and `next start` loads `.env.local`/`.env.production(.loca
 `WARDEN_ALLOW_DESTRUCTIVE` or any `WARDEN_SWEEP_*` in the app directory's env files refuses every
 sweep (`host-gate.ts` / `app-env.ts`); read gates through `currentDestructiveGate()` and
 `trustedGateEnv()`, never bare `process.env`. **The file check alone is not enough** — a process
-keeps what it loaded at start, and dotenv reads forms (`NAME: value`, `prisma/.env`) a narrow
-parser misses — so on a VM a gate value in the process that the root-owned drop-ins do not set
+keeps what it loaded at start, and dotenv reads forms (`NAME: value`) a narrow parser misses, and
+`prisma/.env` was loaded by Prisma before 7 — so on a VM a gate value in the process that the root-owned drop-ins do not set
 to exactly that value is untrusted however it got in (`hostGateDrift`).
 
 ## Operational rules, each paid for in September 2026
@@ -353,8 +353,9 @@ click-tracking fragment while every visible name in it was invented.
   serialises every captured value into the rendered form as an encrypted bound argument, so
   `s.domains[x]` inside an action shipped the whole decrypted settings object, secrets included,
   to every viewer (S2). Call `getSettings(prisma)` inside the action and capture only non-secret
-  ids. After `next build`, `encryptActionBoundArgs(` in `.next/server/app/**/page.js` shows what
-  each page binds.
+  ids. After `next build`, `grep -rl encryptActionBoundArgs .next/server/chunks/ssr` lists the page
+  chunks that bind arguments (one per page, plus Next's own runtime; Turbopack moved them out of
+  `.next/server/app/**/page.js` in Next 16) — read those to see what each page binds.
 - **A state change is a conditional write on the state the operator saw**
   (`updateMany where {id, state: from}`); count 0 means someone else got there first, so say so
   instead of overwriting. Validate a posted state with `parseState(v, Object.values(<Prisma
@@ -398,8 +399,9 @@ click-tracking fragment while every visible name in it was invented.
 - **`currentUser()` can throw Next's redirect** (an account that must change its password).
   Never call it, `requireUser` or `requireRole` inside a try/catch that swallows errors. A new
   non-`/api` route handler that such an account must reach goes in `mustChangeGate`. The
-  middleware stamps `x-warden-path` on every request and overwrites a client-sent one; do not add
-  matcher exclusions for page paths, or that page accepts a forged header.
+  proxy (`src/proxy.ts`, Next's middleware before Next 16) stamps `x-warden-path` on every
+  request and overwrites a client-sent one; do not add matcher exclusions for page paths, or
+  that page accepts a forged header.
 - **Any new code path that checks a password uses `beginLoginAttempt()`** before its first
   await, and settles it with `loginAttemptFailed()` / `loginAttemptSucceeded()`. Never
   `loginLockRemainingMs()`, then an await, then `recordLoginFailure()`: 40 parallel POSTs got 40

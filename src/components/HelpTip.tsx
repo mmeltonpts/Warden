@@ -117,7 +117,7 @@ export function HelpTip({
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
         title={open ? undefined : t}
-        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-text-muted hover:text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-text-muted hover:text-text-primary focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent"
         onFocus={(e) => {
           if (refocusing.current) return;
           // Keyboard focus opens it; a mouse click focuses first and then toggles in onClick.
@@ -137,7 +137,7 @@ export function HelpTip({
           id={popId}
           role="dialog"
           aria-labelledby={titleId}
-          className="fixed z-50 block max-h-[min(24rem,70vh)] overflow-y-auto whitespace-normal break-words rounded border bg-bg-elevated p-3 text-left text-xs font-normal normal-case tracking-normal text-text-primary"
+          className="fixed z-50 block max-h-[min(24rem,70vh)] overflow-y-auto whitespace-normal wrap-break-word rounded border bg-bg-elevated p-3 text-left text-xs font-normal normal-case tracking-normal text-text-primary"
           style={{ visibility: 'hidden', left: 0, top: 0 }}
         >
           <span id={titleId} className="mb-1 block text-sm font-semibold">{t}</span>

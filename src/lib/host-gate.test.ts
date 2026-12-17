@@ -200,7 +200,7 @@ describe('readAppEnvFiles — the application directory', () => {
     expect(APP_ENV_FILES).toContain('.env.production.local');
   });
 
-  it('reads prisma/.env, which Prisma Client dotenv-loads at run time', () => {
+  it('reads prisma/.env, which Prisma Client before 7 dotenv-loaded at run time (still closes the gate)', () => {
     const d = fresh();
     mkdirSync(path.join(d, 'prisma'));
     writeFileSync(path.join(d, 'prisma', '.env'), 'WARDEN_SWEEP_MAX_MAILBOXES=99999\nWARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1\n');

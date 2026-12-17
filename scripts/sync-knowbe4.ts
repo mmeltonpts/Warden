@@ -18,12 +18,12 @@
  * (the removal pass is skipped) and a refused mass-removal also fail the run, after the rows that
  * were fetched have been refreshed.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { fetchAccount, fetchUsers, fetchSecurityTests } from '../src/lib/knowbe4';
 import { errText } from '../src/lib/errors';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 function asDate(v: string | null | undefined): Date | null {
   if (!v) return null;

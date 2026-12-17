@@ -29,7 +29,7 @@
  * destroyed 51 live IEP messages — and that account is in the SENDER list right now. A hunt
  * that swept its own matches would have deleted them. A human reads the preview and decides.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { gamRead } from '../src/lib/gam-read';
 import { messagesOutputReason } from '../src/lib/worker';
@@ -38,7 +38,7 @@ import { huntTerms, attribute, UNATTRIBUTED, huntExclusions, isOwnTraffic } from
 import { sendUnnotified } from '../src/lib/notice';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 const DRY = process.argv.includes('--dry');
 function argDays(): number {

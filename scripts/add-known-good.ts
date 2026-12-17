@@ -20,10 +20,10 @@
  * FILE FORMAT:
  *   [ { "value": "no-reply@vendor.example", "notes": "Why this is legitimate, and who confirmed it." } ]
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { readFileSync } from 'node:fs';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 async function main() {
   const arg = process.argv[2];

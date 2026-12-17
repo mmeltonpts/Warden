@@ -29,14 +29,14 @@
  * stopped at the limit, the script fails loudly (nothing is half-written) — run it again with a later --since, since
  * the history it builds is only as long as the baseline window anyway.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { fetchLoginEvents } from '../src/lib/loginscan';
 import { GAM_TIMEOUT_MAX_MS } from '../src/lib/gam-ledger';
 import { buildBaseline, assessRisk, ipPrefix, type RawLoginEvent } from '../src/lib/baseline';
 import { getSettings } from '../src/lib/settings';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 function arg(name: string): string | null {
   const i = process.argv.indexOf(name);

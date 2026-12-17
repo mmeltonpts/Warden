@@ -163,7 +163,7 @@ export function AssistantChat({ aiEnabled, level = 'read' }: { aiEnabled: boolea
         </div>
       )}
 
-      <div className="min-h-[18rem] space-y-3 rounded border bg-bg-surface p-4">
+      <div className="min-h-72 space-y-3 rounded border bg-bg-surface p-4">
         {turns.length === 0 && (
           <div className="text-sm text-text-muted">
             Ask about an incident, a report, sign-in flags, or a campaign to clean up. Claude is
@@ -178,7 +178,7 @@ export function AssistantChat({ aiEnabled, level = 'read' }: { aiEnabled: boolea
               {t.role === 'you' ? <User size={16} /> : <Bot size={16} />}
             </div>
             <div className="min-w-0 flex-1">
-              <div className="whitespace-pre-wrap break-words">{t.text}</div>
+              <div className="whitespace-pre-wrap wrap-break-word">{t.text}</div>
               {t.note && <div className="mt-1 text-xs text-text-muted">{t.note}</div>}
               {t.proposal && <Proposal p={t.proposal} level={level} />}
               {t.rule && <RuleProposal r={t.rule} />}
@@ -219,7 +219,7 @@ export function AssistantChat({ aiEnabled, level = 'read' }: { aiEnabled: boolea
             rows={2}
             disabled={!aiEnabled}
             placeholder={aiEnabled ? 'Ask Claude…  (Ctrl/⌘+Enter to send)' : 'Enable Claude in Settings first'}
-            className="min-h-[2.5rem] flex-1 rounded border bg-bg-elevated px-3 py-2 text-sm"
+            className="min-h-10 flex-1 rounded border bg-bg-elevated px-3 py-2 text-sm"
           />
           <button className="btn btn-primary" disabled={!aiEnabled || pending || !input.trim()} onClick={() => void send()}>
             Send

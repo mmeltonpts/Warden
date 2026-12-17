@@ -55,7 +55,7 @@
  *           role holders' addresses, such as a `gam print admins` CSV)
  */
 import { readFileSync } from 'node:fs';
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients, type WardenSettings } from '../src/lib/settings';
 import { gamRead } from '../src/lib/gam-read';
 import { adminAuditOptions, adminOutputProblem, parseUsers } from '../src/lib/admin-audit';
@@ -75,7 +75,7 @@ import { districtKeysNow } from '../src/lib/key-watch-state';
 import { normalizeClientId } from '../src/lib/oauth-clients';
 import { runByHand, withoutAsFlag } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** WardenSetting rows holding each source's event-time cursor (ISO). */
 export const CURSOR_KEYS: Record<AdminLogSource, string> = {

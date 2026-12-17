@@ -11,7 +11,7 @@
  *
  * Read-only against Google. Safe to re-run: reports de-duplicate on Gmail message id.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings } from '../src/lib/settings';
 import { parseReportBody, isKnownGood, campaignKey, reportQuery, dedupeKey } from '../src/lib/reports';
 import { gamCompleted } from '../src/lib/gam';
@@ -19,7 +19,7 @@ import { gamRaw, gamRead } from '../src/lib/gam-read';
 import { errText } from '../src/lib/errors';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** Bodies are normally a few KB. Cap defensively so one pathological message cannot
  *  bloat the row; truncation is visible on the detail page. */

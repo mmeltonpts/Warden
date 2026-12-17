@@ -219,7 +219,7 @@ sudo -u "$AGENT_USER" tar -C "$STAGE_DIR" --exclude node_modules --exclude .next
   | sudo -u "$APP_USER" tar -C "$APP_DIR" --no-same-owner -xf -
 sudo -u "$APP_USER" chmod 0600 "$APP_DIR/.env" 2>/dev/null || true
 
-# Dev deps are build-time inputs (tailwindcss, postcss, autoprefixer).
+# Dev deps are build-time inputs (tailwindcss, @tailwindcss/postcss, postcss).
 # Install everything, build, then prune.
 log "installing dependencies"
 if [[ -f "$APP_DIR/package-lock.json" ]]; then
@@ -235,7 +235,8 @@ log "applying schema"
 if compgen -G "$APP_DIR/prisma/migrations/*/migration.sql" >/dev/null; then
   sudo -u "$APP_USER" -H bash -lc "cd '$APP_DIR' && npx prisma migrate deploy"
 else
-  sudo -u "$APP_USER" -H bash -lc "cd '$APP_DIR' && npx prisma db push --skip-generate"
+  # Prisma 7 removed --skip-generate (db push no longer generates; the client was generated above).
+  sudo -u "$APP_USER" -H bash -lc "cd '$APP_DIR' && npx prisma db push"
 fi
 
 log "building"

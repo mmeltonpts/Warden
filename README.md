@@ -197,8 +197,8 @@ The reference install serves one district with about 1,360 staff and 6,300 stude
 - **Builds.** On a VM, every install and upgrade runs `npm run build`, which needs about 2 GB
   of RAM on its own. On a 4 GB host, upgrade outside an incident. The Docker image comes
   prebuilt.
-- **App on disk.** `node_modules` (661 MB) and the built console in `.next` (454 MB) take
-  about 1.1 GB together.
+- **App on disk.** `node_modules` (about 660 MB) and the built console in `.next` (about 80 MB since Next 16, half of
+  it Turbopack's build cache; 454 MB before) take about 750 MB together.
 - **Database growth.** The reference database is 211 MB after about 2.5 months; sign-in
   history is 148 MB of that. Retention is off by default, so everything is kept — except the
   district-app traces (0.1.36): one row per app, mailbox and day for Warden's own key (every staff
@@ -1990,6 +1990,89 @@ Versions below 1.0 are marked pre-release.
   the person out and emailed them, and nobody ever saw the new one. Now the token can be read again for 15 seconds
   after its first read, and only by the Warden user who made it (anyone else gets nothing and does not use it up). A
   refresh after that still shows nothing; the 5-minute limit is unchanged.
+- **Upgrading to 0.1.40:** nothing to do by hand — no migration, setting, host gate or Google scope. **Security
+  patch:** Next.js 15.5.29 → 15.5.31 (`package.json` now requires `^15.5.31`), which fixes the Next.js advisories of
+  2026-12-15 — among them GHSA-4f2j-f7g9-g3gf (server-action redirect chains), GHSA-v7pf-f7p7-pj9g (XSS through a
+  link `href`) and GHSA-88fg-wmqf-r2vf (denial of service from a HEAD request to a streaming route). Also in-range
+  updates of nodemailer, React, tsx, autoprefixer and postcss. Still reported by `npm audit` and fixed by the next
+  major upgrades rather than here: the copy of postcss bundled inside Next 15 (build time only, and only when
+  processing untrusted CSS, which Warden never does; fixed by Next 16), the Prisma CLI's config loader (`effect`,
+  `deepmerge-ts`; fixed by Prisma 7.10.1) and zod (unused; removed in a following release). The Dependabot configuration now
+  ignores major versions of `@types/node`, which follows the Node that runs Warden (22).
+- **Upgrading to 0.1.41:** nothing to do by hand. **bcryptjs 2.4.3 → 3.0.3** (it ships its own types, so
+  `@types/bcryptjs` is gone). Passwords set from now on are stored with the `$2b$` prefix instead of `$2a$`; both
+  verify, so every existing password keeps working, and rolling back to 0.1.40 still verifies the new ones. A test
+  now pins a real `$2a$` hash, so a future library change cannot silently lock out accounts made before this one.
+- **Upgrading to 0.1.42:** nothing to do by hand. **zod removed.** It was listed as a dependency but nothing in
+  Warden imported it, so it was dead weight that still carried an advisory (GHSA-mrhx-c7xc-m3w5) and a pending
+  major-version upgrade.
+- **Upgrading to 0.1.43:** nothing to do by hand. **lucide-react 0.468 → 1.94** (the icon set). Every icon Warden
+  uses still exists; a few are redrawn in the new set, so some navigation and status icons look slightly different.
+- **Upgrading to 0.1.44:** nothing to do by hand; nothing changes at run time. **Build tools:** vitest 2 → 5 (with
+  Vite 8 listed explicitly, which vitest 5 needs as a peer) and TypeScript 5.9 → 6.0. vitest 5 needs Node 22.12 or
+  later to run the tests; the VM never runs them (`npm prune --omit=dev` removes vitest after the build). Under
+  TypeScript 6, a side-effect import must resolve, so `src/types/css.d.ts` declares global stylesheets. One slow
+  test (it parses every source file) has an explicit timeout. TypeScript 7 is not taken yet: it has no compiler
+  API, which Next 15 and one of Warden's tests use.
+- **Upgrading to 0.1.45:** **Next.js 15 → 16.5.3.** No migration, setting, host gate or Google scope. **By hand, once,
+  only if your upgrade copies files over the old install** (the agent's `warden-deploy` does; a `git pull` or the
+  Docker image does not): delete `src/middleware.ts` and `src/middleware.test.ts` from the install directory first.
+  Next 16 renamed middleware to *proxy* (`src/proxy.ts`) and refuses to build when both files exist, and a failed
+  build leaves nothing for `warden-web` to start after its next restart. What changes:
+  - The sign-in backstop is now `src/proxy.ts` and runs in the Node.js process instead of the edge sandbox. It does
+    the same thing: no session cookie means `/login` for a page and a JSON 401 for `/api`, and it stamps the path
+    header the forced password change relies on.
+  - `next build` uses Turbopack. The build is smaller (`.next` about 80 MB instead of 454 MB) and prints two
+    harmless "Dynamic filesystem access" warnings. A date regex in the KnowBe4 code is written differently,
+    because Tailwind read it as a class name and produced CSS that Turbopack refused.
+  - `npm run lint` is gone (Next 16 removed `next lint`, and Warden has no ESLint configuration).
+  - `tsconfig.json` carries the two changes `next build` makes (`"jsx": "react-jsx"`, `.next/dev/types`), so the
+    first build on a host does not rewrite it.
+  - Next 16 still renders a server action's redirect target on the server first, so the 15-second window for
+    one-time passwords (0.1.39) stays.
+  - It also clears the remaining Next advisory: the copy of postcss bundled inside Next 15.
+- **Upgrading to 0.1.46:** nothing to do by hand. **Tailwind CSS 3 → 4.3.** The console should look the same except
+  for one deliberate change: **the typeface.** The font setting named a CSS variable that was never defined, which
+  made the whole declaration invalid, so the console has been drawn in the browser's default serif (Times New Roman)
+  all along. It now uses the intended sans-serif stack (Inter if installed, otherwise the system UI font — Segoe UI
+  on Windows). What else changed:
+  - The theme moved from `tailwind.config.ts` (deleted) into `src/app/globals.css` (`@theme`). The component
+    classes (`btn`, `pill`, `card`, …) are Tailwind v4 utilities; the base styles sit in `@layer base` so utilities
+    still override them. Class names are scanned from `src/` only, as before.
+  - `autoprefixer` is gone (Tailwind 4 adds vendor prefixes itself) and PostCSS uses `@tailwindcss/postcss`.
+  - Kept as in v3 on purpose: placeholder text colour, the 6 px corner of a bare `rounded`, and the spacing under
+    *Investigate all* on Sign-in risk and above *Continue* in the setup wizard.
+  - Browsers: Tailwind 4 needs Chrome/Edge 111+, Safari 16.4+ or Firefox 128+. Managed Chrome, Edge and current
+    ChromeOS are well past that; an old iPad below iOS 16.4 would render the console badly.
+  - Components copied to or from Sentinel or CampusLink (still on Tailwind 3): `wrap-break-word`,
+    `outline-hidden` and `shadow-sm` are v4 names (v3: `break-words`, `outline-none`, `shadow`).
+- **Upgrading to 0.1.47:** nothing to do by hand on a VM or Docker install, and no schema change; the deploy runs
+  `prisma generate` and `prisma migrate deploy` as before. **Prisma 6 → 7.10.1.**
+  - Warden reaches PostgreSQL through node-postgres (`@prisma/adapter-pg`); Prisma's separate query engine is gone.
+    The connection string moved out of `prisma/schema.prisma` into `prisma.config.ts` (the CLI) and
+    `src/lib/prisma-client.ts` (the app). `DATABASE_URL` itself is unchanged, and its `?schema=` is still used.
+  - Prisma no longer reads `.env` itself. The systemd units, `next start` and Docker set the environment as before. A
+    script run by hand (`npx tsx scripts/…`) and `npx prisma …` load `/opt/warden/.env` only when `DATABASE_URL` is
+    not already set, and never over a name that is. Nothing reads `prisma/.env` any more; a host gate written there
+    still closes the gate.
+  - Connections: at most 10 per process, and a query that waits more than 10 seconds for one fails instead of hanging
+    (Prisma 6's `pool_timeout`). Prisma-only URL parameters (`connection_limit`, `pool_timeout`, `connect_timeout`)
+    are ignored now; `sslmode` is read by node-postgres.
+  - Error text: a database error reads the same in the scheduler as in the console, the reason only. The scheduler
+    used to record Prisma's code frame and cut the reason off. A code the message does not show is added:
+    `(code: ECONNREFUSED)` or `(code: P1001)` means PostgreSQL is not accepting connections.
+  - `npm audit` is clean. Prisma 7 replaces the flagged `deepmerge-ts`, and `package.json` `overrides` lifts the
+    `effect` that Prisma pins to a patched 3.x (see SECURITY.md).
+  - A one-off script of your own that does `new PrismaClient()` must call `newPrisma()` from
+    `src/lib/prisma-client.ts` instead: Prisma 7 refuses a client without an adapter.
+  - `deploy/grant-deploy.sh` no longer passes `--skip-generate` to `prisma db push` (Prisma 7 removed it). That line
+    runs only for a tree with no migrations, so the installed `warden-deploy` is unaffected until root next re-runs
+    `grant-deploy.sh`.
+  - TypeScript stays on 6.0 for now (a build tool; nothing changes at run time). TypeScript 7 type-checks Warden
+    cleanly and about ten times faster, but it has no JavaScript API, and the GAM launch guard test parses source
+    with it. The stopgap package for that API (`@typescript/typescript6`) brings its own TypeScript 6, which takes
+    over `node_modules/.bin/tsc`, so `npx tsc` and CI would quietly keep checking with 6. Dependabot ignores
+    TypeScript majors until the guard moves to TypeScript 7's own API.
 
 ## Backup and recovery
 
@@ -2095,6 +2178,11 @@ The scripts in `scripts/` run as the `warden` user on the host, for example
 `private/`, which is gitignored. That includes incident records, known-good senders and
 partner contacts. **Never commit domains, addresses, IP ranges, hostnames or people's names**;
 tests use `example.org` and invented names.
+
+On Windows, run the tests from a working directory whose drive letter is upper case (`C:\…`). An editor that
+opens the folder as `c:\…` makes vitest load its own modules twice under the two spellings, and every test file
+then fails before running with `Cannot read properties of undefined (reading 'config')`. Linux (CI, the VM, the
+Docker build) is not affected.
 
 ## License
 

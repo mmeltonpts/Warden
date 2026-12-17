@@ -7,10 +7,10 @@
  * lost. Once an account exists the code is useless — /setup only accepts it while the
  * console has no users at all.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { issueSetupToken, hasAnyUser } from '../src/lib/setup';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 async function main() {
   if (await hasAnyUser(prisma)) {

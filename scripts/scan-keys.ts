@@ -46,7 +46,7 @@
  *             district network the GAM run ledger explains, with the first unexplained ones. Writes nothing (but the
  *             ledger rows of its own GAM reads), emails nothing, reopens nothing.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import os from 'node:os';
 import { open as fsOpen } from 'node:fs/promises';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
@@ -80,7 +80,7 @@ import {
   reconcileUses, unledgeredSystemic
 } from '../src/lib/key-watch-ledger';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** One filtered token-log read (at most 4 hours of one key). Ten minutes is generous. */
 export const GAM_TIMEOUT_MS = 600_000;

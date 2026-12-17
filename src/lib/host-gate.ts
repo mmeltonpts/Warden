@@ -24,7 +24,7 @@
  * Reading the files is not enough on its own: the process environment was loaded when the process
  * STARTED, so a line written before a restart and deleted after it leaves the value in process.env
  * with nothing left in any file — and loaders accept more syntax than any one scanner (dotenv takes
- * `NAME: value`; Prisma Client loads prisma/.env). So on a VM install the gate also compares the
+ * `NAME: value`; Prisma Client before 7 loaded prisma/.env). So on a VM install the gate also compares the
  * process environment with the TRUSTED source itself — the units' root-owned drop-ins
  * (systemdGateSources): a host-gate variable this process has that no drop-in sets to exactly that
  * value came from somewhere the warden user can write, however it got in, and closes the gate
@@ -35,9 +35,12 @@ export type Env = Record<string, string | undefined>;
 
 /**
  * The env files of the application directory: the one systemd loads (EnvironmentFile=, `.env`),
- * every one Next.js loads for some NODE_ENV, and prisma/.env — `prisma generate` records the
- * schema directory's .env and Prisma Client dotenv-loads it (and the root .env) into process.env
- * at run time, in the web process and the scheduler alike. Absent files are fine.
+ * every one Next.js loads for some NODE_ENV, and prisma/.env. Up to Prisma 6, Prisma Client
+ * dotenv-loaded the schema directory's .env (and the root .env) into process.env at run time, in
+ * the web process and the scheduler alike. Since Prisma 7 (0.1.47) nothing reads prisma/.env —
+ * prisma-client.ts loads only the root .env, for a script run by hand — but it stays on the list:
+ * a gate written there was meant to be read, and a file the app can write never holds a gate.
+ * Absent files are fine.
  */
 export const APP_ENV_FILES: readonly string[] = [
   '.env',
@@ -75,7 +78,7 @@ export function isHostGateVar(name: string): boolean {
 /**
  * Every name an env file's text assigns — a SUPERSET of what every loader of these files accepts,
  * so a check built on it errs toward closed. `NAME=…` (systemd, dotenv) and `NAME: …` / `NAME:…`
- * (dotenv — which @next/env and Prisma Client bundle — accepts the YAML-style form), optionally
+ * (dotenv — which @next/env bundles, as Prisma Client did before 7 — accepts the YAML-style form), optionally
  * `export NAME`, leading whitespace allowed. Comment lines (`#`, `;`) are skipped: no loader reads
  * one. Every line terminator a loader honours separates lines — CRLF, LF, a bare CR, and U+2028 /
  * U+2029, which dotenv's multiline regex treats as line starts — so none can hide an assignment.
@@ -305,7 +308,7 @@ export function dropinEnvironment(texts: readonly string[]): Record<string, stri
 /**
  * The host-gate variables (`isGate`) this process's environment has that the unit's root-owned
  * drop-ins do not set to exactly that value — every one of them when the drop-ins could not be
- * read. However such a value got in (EnvironmentFile=, Next's or Prisma's dotenv, a line deleted
+ * read. However such a value got in (EnvironmentFile=, Next's dotenv, a hand-run script's .env, a line deleted
  * since the process started, a unit file the deploy agent installed), it is not root's, so it is
  * never trusted. A variable the drop-in sets that this process lacks is not drift: the process
  * simply runs on the default until it is restarted.

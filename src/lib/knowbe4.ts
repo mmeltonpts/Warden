@@ -275,7 +275,9 @@ export interface Kb4EventInput {
  * is worse than a rejected request because it silently loses events.
  */
 export function externalId(prefix: string, mailbox: string, when: Date): string {
-  const stamp = when.toISOString().replace(/[-:T]/g, '').slice(0, 14); // YYYYMMDDHHMMSS
+  // Digits only, YYYYMMDDHHMMSS. Written as \D, not as a bracketed class of the separators: Tailwind scans source
+  // files (comments too) for class names, and that bracket became a CSS rule Turbopack's parser rejects.
+  const stamp = when.toISOString().replace(/\D/g, '').slice(0, 14);
   const local = mailbox.split('@')[0].replace(/[^a-z0-9.]/gi, '').slice(0, 30);
   return `${prefix}-${local}-${stamp}`.slice(0, 64);
 }

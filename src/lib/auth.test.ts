@@ -41,7 +41,7 @@ import {
   hashPassword, passwordIssueRefusal, DUMMY_HASH, REQUEST_PATH_HEADER, PASSWORD_PATH, SESSION_IDLE_MS,
   SESSION_TOUCH_MS
 } from './auth';
-import { PATH_HEADER } from '../middleware';
+import { PATH_HEADER } from '../proxy';
 
 const T0 = new Date('2026-11-27T12:00:00Z');
 const ago = (ms: number) => new Date(T0.getTime() - ms);
@@ -101,7 +101,7 @@ describe('activity and the forced-change gate', () => {
     }
   });
 
-  it('reads the same header the middleware stamps', () => {
+  it('reads the same header the proxy stamps', () => {
     expect(REQUEST_PATH_HEADER).toBe(PATH_HEADER);
   });
 });
@@ -167,6 +167,28 @@ describe('verifyLogin timing', () => {
   });
 });
 
+describe('stored password hashes across bcryptjs versions', () => {
+  // Made by bcryptjs 2.4.3, which wrote the $2a$ prefix. bcryptjs 3 writes $2b$. Every account whose
+  // password was set before the upgrade still holds a $2a$ hash, so if a library change ever stopped
+  // verifying them, every one of those accounts would be locked out with nothing but "wrong password".
+  const PRE_V3_PLAIN = 'Fixture passphrase, not a real one 7';
+  const PRE_V3_HASH = '$2a$04$wsI.lPK4iDvDOc/8Hx.kqevC.L0gWJikfxHZiwU4KIYt0BUQCZUkO';
+
+  it('still signs in with a password stored before the bcryptjs 3 upgrade', async () => {
+    db.wardenUser.findUnique.mockResolvedValueOnce(user({ passwordHash: PRE_V3_HASH }));
+    expect(await verifyLogin('responder@example.org', PRE_V3_PLAIN)).not.toBeNull();
+    db.wardenUser.findUnique.mockResolvedValueOnce(user({ passwordHash: PRE_V3_HASH }));
+    expect(await verifyLogin('responder@example.org', PRE_V3_PLAIN + ' ')).toBeNull();
+  });
+
+  it('verifies a newly set password', async () => {
+    const h = await hashPassword(PRE_V3_PLAIN);
+    expect(h).toMatch(/^\$2[ab]\$12\$/);
+    db.wardenUser.findUnique.mockResolvedValueOnce(user({ passwordHash: h }));
+    expect(await verifyLogin('responder@example.org', PRE_V3_PLAIN)).not.toBeNull();
+  });
+});
+
 describe('currentUser', () => {
   it('refuses and deletes a session idle past the timeout', async () => {
     db.wardenSession.findUnique.mockResolvedValueOnce(session({ lastSeenAt: new Date(Date.now() - SESSION_IDLE_MS - 1000) }));
@@ -190,7 +212,7 @@ describe('currentUser', () => {
     db.wardenSession.findUnique.mockResolvedValue(session({ user: user({ mustChangePassword: true }) }));
     req.path = '/users';
     await expect(currentUser()).rejects.toThrow(`REDIRECT ${PASSWORD_PATH}`);
-    req.path = null; // middleware did not stamp it: still not the change page
+    req.path = null; // the proxy did not stamp it: still not the change page
     await expect(currentUser()).rejects.toThrow(`REDIRECT ${PASSWORD_PATH}`);
     req.path = '/api/pulse';
     expect(await currentUser()).toBeNull();

@@ -35,7 +35,7 @@
  *           (pulls and PRINTS the inventory and findings — writes nothing, emails nobody; works
  *           with the audit switched off, so you can read it before turning it on)
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { gamRead } from '../src/lib/gam-read';
 import {
@@ -50,7 +50,7 @@ import { errText } from '../src/lib/errors';
 import { fmtTs, setDefaultTz } from '../src/lib/time';
 import { runByHand, withoutAsFlag } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 const USER_FIELDS =
   'primaryemail,suspended,isadmin,isdelegatedadmin,isenrolledin2sv,isenforcedin2sv,lastlogintime,creationtime,orgunitpath';

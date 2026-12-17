@@ -1,12 +1,11 @@
 {
   "name": "warden",
-  "version": "0.1.39",
+  "version": "0.1.47",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3006",
     "build": "next build",
     "start": "next start -p 3006 -H 127.0.0.1",
-    "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -17,28 +16,33 @@
     "gam": "tsx scripts/gam.ts"
   },
   "dependencies": {
-    "@prisma/client": "^6.1.0",
-    "bcryptjs": "^2.4.3",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "bcryptjs": "^3.0.3",
     "clsx": "^2.1.1",
-    "lucide-react": "^0.468.0",
-    "next": "^15.5.29",
+    "lucide-react": "^1.94.0",
+    "next": "^16.5.3",
     "nodemailer": "^10.0.15",
-    "prisma": "^6.1.0",
+    "prisma": "7.10.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tsx": "^4.19.2",
-    "zod": "^3.24.1"
+    "tsx": "^4.19.2"
   },
   "devDependencies": {
-    "@types/bcryptjs": "^2.4.6",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^22.10.2",
     "@types/react": "^19.0.2",
     "@types/react-dom": "^19.0.2",
-    "autoprefixer": "^10.4.20",
     "postcss": "^8.5.10",
-    "tailwindcss": "^3.4.17",
-    "typescript": "^5.9.3",
-    "vitest": "^2.1.9"
+    "tailwindcss": "^4.3.5",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   },
-  "license": "SEE LICENSE IN LICENSE"
+  "license": "SEE LICENSE IN LICENSE",
+  "overrides": {
+    "@prisma/config": {
+      "effect": "^3.22.1"
+    }
+  }
 }

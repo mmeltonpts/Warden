@@ -1253,7 +1253,7 @@ export default async function JobPage({
           <ul className="space-y-2">
             {removableItems.map((it, i) => (
               <li key={i} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-xs">
-                <span className="min-w-0 break-words">
+                <span className="min-w-0 wrap-break-word">
                   <span className="pill pill-muted mr-2">{REMOVE_LABEL[it.kind]}</span>
                   <span className="mono">{it.label}</span> <HelpTip id={`action.remove-${it.kind}`} />
                 </span>
@@ -1687,7 +1687,7 @@ export default async function JobPage({
                         looks like a Warden notice
                       </span>
                     ) : null}
-                    <span className="block break-words">{m.subject ?? '(no subject)'}</span>
+                    <span className="block wrap-break-word">{m.subject ?? '(no subject)'}</span>
                     {m.sender ? <span className="mono block text-text-muted">{m.sender}</span> : null}
                   </span>
                 </label>
@@ -1756,7 +1756,7 @@ export default async function JobPage({
               : 'None recorded. A job that ran before the run ledger existed (0.1.37) has none; so does one refused before GAM ran.'}
           </p>
         ) : (
-          <div className="max-h-[28rem] overflow-auto">
+          <div className="max-h-112 overflow-auto">
             {gamRuns.more && (
               <p className="mb-2 text-warning">
                 Showing the newest {gamRuns.rows.length} runs only &mdash; this job has more. Every run is on the{' '}

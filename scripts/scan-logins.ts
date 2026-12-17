@@ -4,7 +4,7 @@
  * Read-only against Google. Writes only to Warden's own database.
  * Run manually:  sudo -u warden npx tsx scripts/scan-logins.ts
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { runLoginScan, nearestGrant, loginReportTimeoutMs } from '../src/lib/loginscan';
 import type { RawLoginEvent, Baseline, AppGrant } from '../src/lib/baseline';
 import { ipPrefix, onDistrictPrefix } from '../src/lib/baseline';
@@ -18,7 +18,7 @@ import { errText } from '../src/lib/errors';
 import { sendWithPending, addPendingIds } from '../src/lib/notice';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 /** One `gam report token user <u>` read around a sign-in: a ±10-minute window, so a minute is plenty. */
 const RESOLVE_GRANT_TIMEOUT_MS = 60_000;

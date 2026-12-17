@@ -15,7 +15,8 @@
  * Warden never suspends an account or resets a password. This produces a confirmed finding
  * for a person to act on.
  */
-import { PrismaClient, WardenRiskState } from '@prisma/client';
+import { WardenRiskState } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { spareConfirmed } from '../src/lib/triage-guards';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { sendMail, sendMessage, render, getBrand, signInVerifiedClear, signInNeedsReview, type Message } from '../src/lib/mailer';
@@ -35,7 +36,7 @@ import { isMailInsertOnly } from '../src/lib/scan-record';
 import { reopenBulkClosed } from '../src/lib/bulk-reopen';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 
 async function main(): Promise<string> {
   const s = await getSettings(prisma);

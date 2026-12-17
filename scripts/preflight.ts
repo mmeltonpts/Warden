@@ -13,7 +13,7 @@
  *
  * Read-only against Google unless --send is passed.
  */
-import { PrismaClient } from '@prisma/client';
+import { newPrisma } from '../src/lib/prisma-client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { gamPathReason } from '../src/lib/gam';
 import { gamRaw, stderrTail } from '../src/lib/gam-read';
@@ -24,7 +24,7 @@ import { sendMail } from '../src/lib/mailer';
 import { kb4Health } from '../src/lib/knowbe4';
 import { runByHand } from './cli-context';
 
-const prisma = new PrismaClient();
+const prisma = newPrisma();
 const SEND = process.argv.includes('--send');
 
 type State = 'ok' | 'fail' | 'warn' | 'skip';
