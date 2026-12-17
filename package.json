@@ -31,14 +31,14 @@
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
-    "@types/node": "^22.10.2",
-    "@types/react": "^19.0.2",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.2",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.5.10",
-    "tailwindcss": "^3.4.17",
-    "typescript": "^5.9.3",
-    "vitest": "^2.1.9"
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   },
   "license": "SEE LICENSE IN LICENSE"
 }
