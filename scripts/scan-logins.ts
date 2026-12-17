@@ -4,19 +4,24 @@
  * Read-only against Google. Writes only to Warden's own database.
  * Run manually:  sudo -u warden npx tsx scripts/scan-logins.ts
  */
-import { spawn } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
-import { runLoginScan, nearestGrant } from '../src/lib/loginscan';
+import { runLoginScan, nearestGrant, loginReportTimeoutMs } from '../src/lib/loginscan';
 import type { RawLoginEvent, Baseline, AppGrant } from '../src/lib/baseline';
-import { ipPrefix } from '../src/lib/baseline';
+import { ipPrefix, onDistrictPrefix } from '../src/lib/baseline';
 import type { NetVerdict } from '../src/lib/baseline';
-import { MAIL_SCOPE, assertGamPath } from '../src/lib/gam';
+import { gamRaw } from '../src/lib/gam-read';
 import { lookupIp, classifyOrg, netKey } from '../src/lib/rdap';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { sendMail, riskDigest, scanFailure } from '../src/lib/mailer';
 import { setDefaultTz } from '../src/lib/time';
+import { errText } from '../src/lib/errors';
+import { sendWithPending, addPendingIds } from '../src/lib/notice';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
+
+/** One `gam report token user <u>` read around a sign-in: a ±10-minute window, so a minute is plenty. */
+const RESOLVE_GRANT_TIMEOUT_MS = 60_000;
 
 export async function run(opts: { days?: number } = {}) {
   void opts;
@@ -30,7 +35,7 @@ export async function run(opts: { days?: number } = {}) {
     scanDomains.push(settings.domains.students);
   }
 
-  const raised: Array<{ mailbox: string; ts: Date; score: number; reasons: string[]; ip?: string | null; geo?: string | null }> = [];
+  const raised: Array<{ id: string; mailbox: string; ts: Date; score: number; reasons: string[]; ip?: string | null; geo?: string | null }> = [];
 
   // ── network classification ──────────────────────────────────────────────────
   // The datacenter-ASN list cannot separate Cloudflare WARP on a student's phone from
@@ -52,7 +57,8 @@ export async function run(opts: { days?: number } = {}) {
     // On-network is decided before RDAP and regardless of it: the district's own egress
     // range is a fact we hold locally, and it should not depend on a lookup that may be
     // slow, cached stale, or down.
-    const onDistrictNetwork = districtPrefix.length > 0 && ip.startsWith(districtPrefix);
+    // The one matcher for the district prefix (baseline.ts), shared with the key watch's egress check (0.1.36).
+    const onDistrictNetwork = onDistrictPrefix(ip, districtPrefix);
 
     let key: string;
     try {
@@ -82,41 +88,65 @@ export async function run(opts: { days?: number } = {}) {
   }
 
   /**
+   * The netblock owner and class the scorer used for this address (0.1.32), stored on the flag when it is
+   * raised and never looked up again at render time — the RDAP cache can drift, and the queue's "Where"
+   * column must show what the score was based on. Read from the memo classifyIp filled during this same
+   * scan (the scorer classified the event before the flag was raised), so it is that verdict, not a new
+   * lookup. Both null when RDAP had no answer for the netblock or the address could not be read.
+   */
+  function storedNet(ip: string | null | undefined): { netOrg: string | null; netClass: string | null } {
+    if (!ip) return { netOrg: null, netClass: null };
+    let key: string;
+    try {
+      key = netKey(ip);
+    } catch {
+      return { netOrg: null, netClass: null };
+    }
+    const owner = netMemo.get(key);
+    if (!owner) return { netOrg: null, netClass: null };
+    return { netOrg: owner.org ? owner.org.replace(/\s+/g, ' ').trim().slice(0, 200) || null : null, netClass: owner.klass };
+  }
+
+  /**
    * Resolve the OAuth app a sign-in's "app access" sensitive action authorized, from the
    * token audit log. The authorize can log a few seconds after the sign-in and the log is
    * eventually consistent, so look in a ±10-minute window and keep the authorize NEAREST the
    * event — a window that also contains Warden's own GAM service grant from a later account
    * check is disambiguated by time. Read-only; any failure returns null and the flag then
-   * says "could not resolve" rather than inventing an answer.
+   * says "could not resolve" rather than inventing an answer. A GAM that exits non-zero or runs
+   * past RESOLVE_GRANT_TIMEOUT_MS is a failure too (0.1.31): its partial output could name the
+   * wrong app, and with no timeout one hung read held up the whole sign-in scan.
+   * 0.1.37: through gamRaw (src/lib/gam-read.ts → the ledgered launcher), so the read is in the GAM run
+   * ledger; a refused GAM path or a ledger that cannot be written rejects, which the scan reads as
+   * "could not resolve" (loginscan.ts catches it) — never as "no app".
    */
   async function resolveGrant(mailbox: string, around: Date): Promise<AppGrant | null> {
     const start = new Date(around.getTime() - 10 * 60_000).toISOString();
     const end = new Date(around.getTime() + 10 * 60_000).toISOString();
-    const csv = await new Promise<string>((resolve) => {
-      // gamPath is an ADMIN-editable setting: never spawn it unless it is the installed GAM.
-      assertGamPath(settings.gamPath);
-      let out = '';
-      // stderr is explicitly ignored, never left as an unread pipe that GAM could block on.
-      const child = spawn(
-        settings.gamPath,
-        ['report', 'token', 'user', mailbox, 'start', start, 'end', end, 'event', 'authorize'],
-        { stdio: ['ignore', 'pipe', 'ignore'] }
-      );
-      child.stdout.on('data', (d) => (out += d));
-      child.on('error', () => resolve(''));
-      child.on('close', () => resolve(out));
-    });
-    return nearestGrant(csv, around, MAIL_SCOPE);
+    const r = await gamRaw(
+      settings.gamPath,
+      ['report', 'token', 'user', mailbox, 'start', start, 'end', end, 'event', 'authorize'],
+      RESOLVE_GRANT_TIMEOUT_MS,
+      { label: 'loginscan: app-grant token read' }
+    );
+    // Only a run that exited 0 is read: a timeout, a spawn error, an over-size output or any other exit is ''.
+    const csv = r.code === 0 && !r.timedOut && !r.tooLarge && !r.spawnError ? r.out : '';
+    return nearestGrant(csv, around);
   }
 
   const run = await prisma.wardenScanRun.create({
     data: { windowStart: new Date(), windowEnd: new Date() }
   });
 
+  let summary = '';
+  let mailProblem: string | null = null;
+  let mailTried = false; // the team email was attempted (sendWithPending then owns the pending list)
   try {
     const result = await runLoginScan(
       {
         gamPath: settings.gamPath,
+        // The login-report read's kill timer: Settings → Job timeout (spec L3), as the other scheduled GAM reads.
+        gamTimeoutMs: loginReportTimeoutMs(settings.scanTimeoutSeconds),
         classifyIp,
         resolveGrant,
         flagThreshold: settings.riskFlagThreshold,
@@ -224,8 +254,7 @@ export async function run(opts: { days?: number } = {}) {
                 if (f.score < worstOpen + MATERIALLY_WORSE) return false;
               }
             }
-            raised.push(f);
-            await prisma.wardenRiskFlag.create({
+            const row = await prisma.wardenRiskFlag.create({
               data: {
                 mailbox: f.mailbox,
                 ts: f.ts,
@@ -235,9 +264,12 @@ export async function run(opts: { days?: number } = {}) {
                 asn: f.asn ?? null,
                 geo: f.geo ?? null,
                 challenge: f.challenge ?? null,
-                suspicious: f.suspicious
+                suspicious: f.suspicious,
+                ...storedNet(f.ip)
               }
             });
+            // Emailed below only once stored: a flag an overlapping scan already stored was emailed then.
+            raised.push({ ...f, id: row.id });
             return true;
           } catch {
             return false; // unique(mailbox, ts) — already flagged by an earlier overlapping scan
@@ -261,46 +293,93 @@ export async function run(opts: { days?: number } = {}) {
       }
     });
 
-    // Notify AFTER the run is recorded, so a relay outage cannot fail the scan.
-    if (raised.length) {
-      const rcpt = await notifyRecipients(prisma);
-      const msg = riskDigest(
-        raised.sort((a, b) => b.score - a.score),
-        settings.consoleUrl
-      );
-      const r = await sendMail(settings.mail, rcpt, msg.subject, msg.text, {
-        throttleKey: `risk-${new Date().toISOString().slice(0, 13)}`
-      });
-      if (r.status !== 'sent' && r.status !== 'disabled' && r.status !== 'throttled') {
-        console.error(`notification failed: ${r.status} ${r.error ?? ''}`);
-      }
-    }
-
-    console.log(
-      `scan ok: ${result.eventsSeen} events (${result.eventsNew} new), ` +
-        `${result.baselinesRebuilt} baselines, ${result.flagsRaised} flags raised ` +
-        `(baseline window ${settings.baselineWindowDays}d, lookback ${settings.scanLookbackHours}h)`
-    );
-  } catch (err) {
-    await prisma.wardenScanRun.update({
-      where: { id: run.id },
-      data: { finishedAt: new Date(), ok: false, error: String(err).slice(0, 1000) }
+    // Notify AFTER the run is recorded, so a relay outage cannot undo the scan. But it can no longer
+    // vanish either (src/lib/notice.ts): the ids of flags whose email did not go are kept in the
+    // loginscan_notice_pending row and sent again every run (while still open), and the job FAILS
+    // meanwhile. It used to log "notification failed" and report the scan OK.
+    mailTried = true;
+    const mail = await sendWithPending(prisma, {
+      key: NOTICE_PENDING_KEY,
+      who: 'loginscan',
+      enabled: true,
+      fresh: raised,
+      loadCarried: async (ids) =>
+        (await prisma.wardenRiskFlag.findMany({ where: { id: { in: ids }, state: { in: ['NEW', 'INVESTIGATING'] } } })).map((f) => ({
+          id: f.id, mailbox: f.mailbox, ts: f.ts, score: f.score, reasons: parseReasons(f.reasons), ip: f.ip, geo: f.geo
+        })),
+      build: (all) => riskDigest([...all].sort((a, b) => b.score - a.score), settings.consoleUrl),
+      send: async (m) => sendMail(settings.mail, await notifyRecipients(prisma), m.subject, m.text, {
+        html: m.html,
+        throttleKey: `risk-${Date.now()}`
+      }),
+      what: (n) => `the email about ${n} sign-in risk flag(s)`,
+      meanwhile: 'the flags are on the Sign-in risk page meanwhile'
     });
-    console.error('scan failed:', err);
+
+    summary =
+      `${result.eventsSeen} events (${result.eventsNew} new), ` +
+      `${result.baselinesRebuilt} baselines, ${result.flagsRaised} flags raised ` +
+      `(baseline window ${settings.baselineWindowDays}d, lookback ${settings.scanLookbackHours}h)${mail.note}`;
+    console.log(`scan ok: ${summary}`);
+    mailProblem = mail.error;
+  } catch (err) {
+    // Flags this run already stored never reached the team email (the run stopped before it): queue
+    // them for the next run's, so a stored flag is never left un-mailed (review finding on 0.1.30).
+    // Guarded like everything here: it must not replace the scan's own error.
+    if (raised.length && !mailTried) {
+      const w = await addPendingIds(prisma, NOTICE_PENDING_KEY, raised.map((f) => f.id), 'loginscan')
+        .catch((e) => ({ ok: false, droppedNow: 0, droppedTotal: 0, error: errText(e) }));
+      if (!w.ok) console.error(`loginscan: ${raised.length} flag(s) raised before the failure could NOT be queued for the team email — they are on the Sign-in risk page`);
+      else console.error(`loginscan: ${raised.length} flag(s) raised before the failure are queued for the next run's team email`);
+    }
+    // Record, email, then REJECT (review C7). This used to record ok:false and return undefined,
+    // which tick's summarise() turned into "completed" — the scheduler and the failed-scan banner
+    // said the sign-in scan was fine while it was failing. Neither the record nor the email may
+    // replace the scan's own error: each is guarded, and the original is what is rethrown.
+    await prisma.wardenScanRun
+      .update({
+        where: { id: run.id },
+        data: { finishedAt: new Date(), ok: false, error: errText(err, 1000) }
+      })
+      .catch((e) => console.error(`could not record the failed scan: ${errText(e)}`));
+    console.error(`scan failed: ${errText(err, 1000)}`);
     try {
       const s = await getSettings(prisma);
-      const msg = scanFailure(String(err).slice(0, 400), 'the Warden console');
+      const msg = scanFailure(errText(err, 400), 'the Warden console');
       await sendMail(s.mail, await notifyRecipients(prisma), msg.subject, msg.text, {
         throttleKey: 'scan-failure'
       });
-    } catch {
-      /* notification is best-effort; the scan failure is already recorded */
+    } catch (e) {
+      /* notification is best-effort; the scan failure is already recorded and is rethrown below */
+      console.error(`scan-failure notification not sent: ${errText(e)}`);
     }
     process.exitCode = 1;
+    throw err;
   } finally {
     await prisma.$disconnect();
   }
+  // The scan itself is recorded ok; a team email that did not go fails the JOB (the banner) without
+  // marking the scan failed or sending a "scan failed" email over a scan that worked.
+  if (mailProblem) throw new Error(`${mailProblem} [run: ${summary}]`);
+  return summary;
 }
 
-// CLI entry point only. Importing this module (tick.ts does) must not run anything.
-if (process.argv[1]?.includes('scan-logins')) void run();
+/** WardenSetting key holding the ids of risk flags whose email has not gone yet. */
+export const NOTICE_PENDING_KEY = 'loginscan_notice_pending';
+
+function parseReasons(json: string): string[] {
+  try {
+    const v = JSON.parse(json) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// CLI entry point only. Importing this module (tick.ts does) must not run anything. The failure was
+// already logged, recorded and emailed inside run(); the exit code carries it to the shell.
+if (process.argv[1]?.includes('scan-logins')) {
+  runByHand('scan-logins', () => run()).catch(() => {
+    process.exitCode = 1;
+  });
+}

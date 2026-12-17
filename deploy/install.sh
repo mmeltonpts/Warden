@@ -229,9 +229,11 @@ as_app "npm prune --omit=dev --no-audit --no-fund" || warn "prune failed — har
 
 # ── systemd ─────────────────────────────────────────────────────────────────
 log "installing systemd units"
-install -m 0644 "$APP_DIR/deploy/warden-web.service"       /etc/systemd/system/warden-web.service
-install -m 0644 "$APP_DIR/deploy/warden-loginscan.service" /etc/systemd/system/warden-loginscan.service
-install -m 0644 "$APP_DIR/deploy/warden-loginscan.timer"   /etc/systemd/system/warden-loginscan.timer
+# From the tree root is running this installer from ($SRC), not the copy in $APP_DIR: the warden
+# user (and so a deploy agent) can write $APP_DIR, and a unit file runs as whatever User= it names.
+install -m 0644 "$SRC/deploy/warden-web.service"       /etc/systemd/system/warden-web.service
+install -m 0644 "$SRC/deploy/warden-loginscan.service" /etc/systemd/system/warden-loginscan.service
+install -m 0644 "$SRC/deploy/warden-loginscan.timer"   /etc/systemd/system/warden-loginscan.timer
 systemctl daemon-reload
 systemctl enable warden-web >/dev/null
 systemctl restart warden-web

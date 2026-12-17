@@ -5,12 +5,13 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { campaignKey } from '@/lib/reports';
 import { getSettings } from '@/lib/settings';
-import { freshnessFor } from '@/lib/freshness';
+import { freshnessForJob } from '@/lib/freshness';
 import { IngestStatus, EmptyQueue } from '@/components/IngestStatus';
 import Link from 'next/link';
 import { Inbox } from 'lucide-react';
 import { WardenAlertState, WardenReportState } from '@prisma/client';
 import { parseState, spareConfirmed, triageErrorText } from '@/lib/triage-guards';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,7 +38,7 @@ export default async function ReportsPage({
   const where = state === 'ALL' ? {} : { state: state as never };
 
   const cfg = await getSettings(prisma);
-  const fresh = await freshnessFor(prisma, 'reports', cfg.schedule.reportsMinutes);
+  const fresh = await freshnessForJob(prisma, cfg, 'reports');
 
   const [matching, reports] = await Promise.all([
     prisma.wardenReport.count({ where }),
@@ -167,7 +168,7 @@ export default async function ReportsPage({
   return (
     <div className="space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Reports</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Reports <HelpTip id="page.reports" /></h1>
         <p className="text-sm text-text-muted">
           What staff flagged with the Phish Alert Button, grouped by campaign.
         </p>
@@ -192,6 +193,7 @@ export default async function ReportsPage({
               {s === 'ALL' ? 'All' : s.replace('_', ' ')}
             </a>
           ))}
+          <HelpTip id="states.reports" />
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           <span className="text-text-muted">Sort</span>

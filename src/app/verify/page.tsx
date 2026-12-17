@@ -8,6 +8,9 @@ import { sendMail } from '@/lib/mailer';
 import { safeBackPath } from '@/lib/triage-guards';
 import { errText } from '@/lib/errors';
 import { PendingButton } from '@/components/PendingButton';
+import { HelpTip } from '@/components/HelpTip';
+import { helpId } from '@/lib/help';
+import { VERIFY_OPEN_WHERE, verifyTitle } from '@/lib/open-work';
 
 export const dynamic = 'force-dynamic';
 
@@ -82,9 +85,12 @@ async function closeVerify(formData: FormData) {
   if (!u || u.role === 'ANALYST') redirect('/login');
   const id = String(formData.get('id') ?? '');
   const v = await prisma.wardenSignInVerify.findUnique({ where: { id }, select: { mailbox: true, code: true } });
+  const at = new Date();
+  // Closing by hand IS handling it (0.1.30): it never reaches the needs-a-human queue.
   const res = v
     ? await prisma.wardenSignInVerify.updateMany({
-        where: { id, state: 'SENT' }, data: { state: 'EXPIRED', closedAt: new Date(), notes: `closed by ${u.email}` }
+        where: { id, state: 'SENT' },
+        data: { state: 'EXPIRED', closedAt: at, notes: `closed by ${u.email}`, handledAt: at, handledBy: u.email, handledNote: 'Closed by hand while waiting (handled another way).' }
       })
     : { count: 0 };
   if (!v || res.count === 0) {
@@ -113,8 +119,11 @@ async function markHandled(formData: FormData) {
   // when the job later recorded DENIED or HIDDEN the alarm never reached the banner or the
   // "Needs action" list (both filter on handledAt null): a takeover alarm suppressed before
   // anyone saw it. The old read-then-write also let a double submit overwrite the first note.
+  // 0.1.30: also a verification that closed REVIEW (nobody could confirm it), one whose closing scan
+  // found persistence, and one whose email could not be sent — the needs-a-human queue's verify items
+  // (VERIFY_OPEN_WHERE), all conditional on still being open.
   const res = await prisma.wardenSignInVerify.updateMany({
-    where: { id, handledAt: null, state: { in: ['DENIED', 'HIDDEN'] } },
+    where: { id, ...VERIFY_OPEN_WHERE },
     data: { handledAt: new Date(), handledBy: u.email, handledNote: note }
   });
   if (res.count === 0) {
@@ -142,10 +151,16 @@ export default async function VerifyPage({
   const tab = tabParam === 'students' ? 'students' : 'staff';
   const s = await getSettings(prisma);
 
-  const [openVerify, openStudents, denied] = await Promise.all([
+  const [openVerify, openStudents, denied, needsPerson] = await Promise.all([
     prisma.wardenSignInVerify.count({ where: { state: 'SENT' } }),
     prisma.wardenStudentVpnNotice.count({ where: { state: 'QUEUED' } }),
-    prisma.wardenSignInVerify.findMany({ where: { state: { in: ['DENIED', 'HIDDEN'] }, handledAt: null }, orderBy: { sentAt: 'desc' } })
+    prisma.wardenSignInVerify.findMany({ where: { state: { in: ['DENIED', 'HIDDEN'] }, handledAt: null }, orderBy: { sentAt: 'desc' } }),
+    // The rest of the needs-a-human queue's verify items: REVIEW, a scan finding, an email not sent.
+    prisma.wardenSignInVerify.findMany({
+      where: { AND: [VERIFY_OPEN_WHERE, { state: { notIn: ['DENIED', 'HIDDEN'] } }] },
+      orderBy: { sentAt: 'desc' },
+      take: 100
+    })
   ]);
 
   const tabLink = (k: string, label: string, n: number) => (
@@ -174,12 +189,12 @@ export default async function VerifyPage({
   return (
     <div className="max-w-5xl space-y-4">
       <header>
-        <h1 className="text-lg font-semibold">Verify</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Verify <HelpTip id="page.verify" /></h1>
         <p className="text-sm text-text-muted">Human-in-the-loop follow-up for risky sign-ins. Warden asks; it never suspends or resets anything itself.</p>
       </header>
 
       <div className="flex flex-wrap gap-1.5 text-xs">
-        {tabLink('staff', 'Staff verification', openVerify + denied.length)}
+        {tabLink('staff', 'Staff verification', openVerify + denied.length + needsPerson.length)}
         {tabLink('students', 'Student VPN', openStudents)}
       </div>
 
@@ -212,6 +227,7 @@ export default async function VerifyPage({
                     <div key={v.id} id={`v-${v.id}`} className="card text-sm">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="pill pill-critical">{v.state === 'HIDDEN' ? 'EMAIL HIDDEN' : 'SAID NO'}</span>
+                        <HelpTip id={v.state === 'HIDDEN' ? 'verify.HIDDEN' : 'verify.DENIED'} />
                         <strong>{v.mailbox}</strong>
                         <a href={`/accounts?user=${encodeURIComponent(v.mailbox)}`} className="text-xs underline">account check</a>
                       </div>
@@ -234,6 +250,7 @@ export default async function VerifyPage({
                           className="min-w-[18rem] flex-1 rounded border bg-bg-elevated px-3 py-1.5 text-xs"
                         />
                         <PendingButton className="btn btn-primary text-xs" pending="Saving…">Mark handled</PendingButton>
+                        <HelpTip id="action.verify-handled" />
                         {need === 'note' && <span className="text-xs text-danger">A note is required.</span>}
                       </form>
                     </div>
@@ -242,13 +259,64 @@ export default async function VerifyPage({
               </div>
             </section>
           )}
+          {needsPerson.length > 0 && (
+            <section className="rounded border p-3" style={{ borderColor: 'rgb(var(--warning) / 0.6)', background: 'rgb(var(--warning) / 0.06)' }}>
+              <h2 className="text-sm font-semibold">
+                Needs a person — not confirmed, or nobody was asked ({needsPerson.length}) <HelpTip id="action.verify-handled" />
+              </h2>
+              <p className="mb-2 text-xs text-text-muted">
+                Nobody could confirm these either way, the closing account scan found something, or the verification email
+                could not be sent. Phone the person, run an account check if anything looks wrong, then record what you did.
+                They stay on the Needs a human page until then.
+              </p>
+              <div className="space-y-2">
+                {needsPerson.map((v) => {
+                  const checks = parseChecks(v.checks);
+                  return (
+                    <div key={v.id} id={`v-${v.id}`} className="card text-sm">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={`pill ${v.outcome === 'ALARM' ? 'pill-critical' : 'pill-high'}`}>{v.outcome ?? v.state}</span>
+                        <HelpTip id={v.outcome === 'ALARM' ? 'verify-outcome.ALARM' : v.state === 'ERROR' ? 'verify.ERROR' : 'verify-outcome.REVIEW'} />
+                        <strong>{v.mailbox}</strong>
+                        <span className="text-xs">{verifyTitle(v)}</span>
+                        <a href={`/accounts?user=${encodeURIComponent(v.mailbox)}`} className="text-xs underline">account check</a>
+                      </div>
+                      <div className="mt-1 text-xs text-text-muted">
+                        signed in {fmt(v.signInTs)} · {v.netOrg ?? '?'}{v.geo ? ` (${v.geo})` : ''} · {v.state === 'ERROR' ? 'tried' : 'emailed'} {fmt(v.sentAt)}
+                        {v.closedAt ? ` · closed ${fmt(v.closedAt)}` : ''}{v.notes ? ` · ${v.notes}` : ''}
+                      </div>
+                      {checks.length > 0 && (
+                        <ul className="mt-1 text-xs text-text-muted">
+                          {checks.slice(-4).map((c, i) => <li key={i}>· {c.label}: {c.detail}</li>)}
+                        </ul>
+                      )}
+                      <form action={markHandled} className="mt-2 flex flex-wrap items-center gap-2">
+                        <input type="hidden" name="id" value={v.id} />
+                        <input
+                          name="note" required maxLength={500}
+                          placeholder="What was done, e.g. called them, it was their phone abroad"
+                          className="min-w-[18rem] flex-1 rounded border bg-bg-elevated px-3 py-1.5 text-xs"
+                        />
+                        <PendingButton className="btn btn-primary text-xs" pending="Saving…">Mark handled</PendingButton>
+                      </form>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
           {vRows.length === 0 ? (
-            <p className="text-sm text-text-muted">Nothing yet. A verification email is sent after a risky VPN or foreign staff sign-in.</p>
+            <p className="text-sm text-text-muted">
+              Nothing yet. A verification email is sent after a risky VPN or foreign staff sign-in.{' '}
+              <HelpTip id="action.verify-email" />
+            </p>
           ) : (
             <>
               {vOpen.length > 0 && (
                 <section>
-                  <h2 className="mb-1 text-sm font-semibold">Waiting ({vOpen.length})</h2>
+                  <h2 className="mb-1 text-sm font-semibold">
+                    Waiting ({vOpen.length}) <HelpTip id="action.verify-email" />
+                  </h2>
                   <div className="space-y-2">
                     {vOpen.map((v) => {
                       const checks = parseChecks(v.checks);
@@ -256,6 +324,7 @@ export default async function VerifyPage({
                         <div key={v.id} className="card text-sm">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="pill">SENT</span>
+                            <HelpTip id="verify.SENT" />
                             <strong>{v.mailbox}</strong>
                             <span className="text-xs text-text-muted">signed in {fmt(v.signInTs)} · {v.netOrg ?? '?'}{v.geo ? ` (${v.geo})` : ''} · emailed {fmt(v.sentAt)}</span>
                           </div>
@@ -281,7 +350,10 @@ export default async function VerifyPage({
                   <tbody>
                     {vClosed.slice(0, 100).map((v) => (
                       <tr key={v.id} className={`border-b align-top ${v.state === 'DENIED' || v.state === 'HIDDEN' ? 'font-medium' : ''}`}>
-                        <td className="td"><span className={`pill ${STATE_PILL[v.state] ?? 'pill'}`}>{v.state}</span></td>
+                        <td className="td">
+                          <span className={`pill ${STATE_PILL[v.state] ?? 'pill'}`}>{v.state}</span>{' '}
+                          <HelpTip id={helpId(`verify.${v.state}`)} />
+                        </td>
                         <td className="td">{v.mailbox}</td>
                         <td className="td text-xs">{v.netOrg ?? '?'}{v.geo ? ` (${v.geo})` : ''}</td>
                         <td className="td text-xs">{fmt(v.signInTs)}</td>
@@ -330,7 +402,7 @@ export default async function VerifyPage({
               {queued.map((n) => (
                 <div key={n.id} className="card flex flex-wrap items-center justify-between gap-2 text-sm">
                   <div>
-                    <strong>{n.student}</strong>
+                    <strong>{n.student}</strong> <HelpTip id="student.QUEUED" />
                     <div className="text-xs text-text-muted">
                       {fmt(n.signInTs)} · {n.netOrg ?? 'VPN'}{n.geo ? ` (${n.geo})` : ''}
                       {' · '}{n.building ?? n.ouPath ?? 'unknown building'}{n.schoolHours ? ' · during school hours' : ''}
@@ -341,7 +413,8 @@ export default async function VerifyPage({
                     <form action={sendNotice}>
                       <input type="hidden" name="id" value={n.id} />
                       <input type="hidden" name="back" value={back} />
-                      <PendingButton className="btn btn-primary text-xs" pending="Sending…" disabled={!s.mail.enabled}>Send handbook notice</PendingButton>
+                      <PendingButton className="btn btn-primary text-xs" pending="Sending…" disabled={!s.mail.enabled}>Send handbook notice</PendingButton>{' '}
+                      <HelpTip id="action.student-notice" />
                     </form>
                     <form action={dismissNotice}>
                       <input type="hidden" name="id" value={n.id} />
@@ -362,7 +435,10 @@ export default async function VerifyPage({
                 <tbody>
                   {handled.map((n) => (
                     <tr key={n.id} className="border-b">
-                      <td className="td"><span className={`pill ${n.state === 'SENT' ? 'pill-ok' : 'pill'}`}>{n.state === 'SENT' ? 'notice sent' : 'dismissed'}</span></td>
+                      <td className="td">
+                        <span className={`pill ${n.state === 'SENT' ? 'pill-ok' : 'pill'}`}>{n.state === 'SENT' ? 'notice sent' : 'dismissed'}</span>{' '}
+                        <HelpTip id={n.state === 'SENT' ? 'student.SENT' : 'student.DISMISSED'} />
+                      </td>
                       <td className="td">{n.student}</td>
                       <td className="td text-xs">{n.building ?? ''}</td>
                       <td className="td text-xs text-text-muted">{n.reviewedBy ?? ''}</td>

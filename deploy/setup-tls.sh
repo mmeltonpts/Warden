@@ -10,11 +10,23 @@
 #
 # The console is intranet-only, so Let's Encrypt usually cannot validate it. A self-signed
 # certificate makes browsers warn once; a certificate from your internal CA does not.
+#
+# Run it as root from a tree root owns (your checkout), not from /opt/warden, which the warden
+# user can write. Since 0.1.31 the deploy agent cannot run it (deploy/grant-deploy.sh): TLS is a
+# person's decision. The console's Host posture page reports plain HTTP as critical.
+#
+# It needs /etc/warden/install.conf (the installer's answers: port, networks, name) and refuses to run
+# without it, changing nothing: on a host whose nginx was set up by hand it would otherwise replace
+# that site with the installer defaults. There, re-run deploy/install.sh, or add TLS to your own site.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/conf.sh"
 [[ $EUID -eq 0 ]] || die "run as root (sudo $0)"
+# Without the installer's answers this would fall back to conf.sh's defaults — port 8443 and every
+# private network — save them, and replace this host's nginx site (a hand-made one included) with them:
+# a moved console and a wider allow list nobody chose. install.sh writes the file before calling this.
+[[ -f "$WARDEN_CONF" ]] || die "no $WARDEN_CONF: this host's nginx was not set up by deploy/install.sh (or by a version from before install.conf). Running this would replace its nginx site with the installer defaults (port ${PORT}, allow ${ALLOW_CIDRS}). Re-run deploy/install.sh from your checkout instead (it asks for the port and the networks, then sets up TLS), or add TLS to your own nginx site by hand. Nothing was changed."
 load_conf
 
 MODE="${1:-selfsigned}"

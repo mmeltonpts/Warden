@@ -12,10 +12,12 @@
  * Read-only against Google. Safe to re-run: reports de-duplicate on Gmail message id.
  */
 import { PrismaClient } from '@prisma/client';
-import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
 import { parseReportBody, isKnownGood, campaignKey, reportQuery, dedupeKey } from '../src/lib/reports';
-import { gamCompleted, isTransientGamError, assertGamPath } from '../src/lib/gam';
+import { gamCompleted } from '../src/lib/gam';
+import { gamRaw, gamRead } from '../src/lib/gam-read';
+import { errText } from '../src/lib/errors';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
 
@@ -23,42 +25,23 @@ const prisma = new PrismaClient();
  *  bloat the row; truncation is visible on the detail page. */
 const BODY_CAP = 64_000;
 
-/**
- * stderr MUST be drained or inherited — never left as an unread pipe.
+/*
+ * GAM runs through the shared readers (src/lib/gam-read.ts; 0.1.37 deleted the private spawn helper that was
+ * here), so every run is in the GAM run ledger, both streams are drained and the kill timer is cleared on every way
+ * out — the old helper left it running after a spawn error, holding the tick open for up to 30 minutes.
  *
- * GAM writes one progress line per mailbox to stderr. Across 1,363 mailboxes that overflows
- * the 64KB pipe buffer, and GAM then blocks forever on the write while this process sits
- * waiting for stdout that will never come. Observed 2026-09-23: 21 minutes wall-clock,
- * 8 seconds of CPU, state S. It looks exactly like a slow scan and is in fact a deadlock.
- *
- * Both streams are piped and drained into buffers, which avoids that deadlock AND lets the
- * caller see the exit code and stderr. The exit code is the whole point: a scan that GAM
- * aborted returns the same "0 rows" as a genuinely empty mailbox, and the report ingest used
- * to call both "no reports found". stderr is echoed to this process so the scan progress still
- * shows in the scheduler log.
+ * stderr MUST be drained, never left as an unread pipe. GAM writes one progress line per mailbox to stderr; across
+ * 1,363 mailboxes that overflows the 64KB pipe buffer, and GAM then blocks forever on the write while this process
+ * waits for stdout that never comes (observed 2026-09-23: 21 minutes wall-clock, 8 seconds of CPU, state S — it
+ * looks exactly like a slow scan). It is echoed to this process so the scan progress still shows in the scheduler
+ * log. The exit code is the whole point: a scan that GAM aborted returns the same "0 rows" as a genuinely empty
+ * mailbox, and the report ingest used to call both "no reports found".
  */
-function gam(
-  gamPath: string,
-  args: string[],
-  timeoutMs = 1_800_000
-): Promise<{ out: string; stderr: string; code: number; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 reports.
-    assertGamPath(gamPath);
-    let out = '';
-    let err = '';
-    let timedOut = false;
-    const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const t = setTimeout(() => { timedOut = true; c.kill('SIGKILL'); }, timeoutMs);
-    c.stdout.on('data', (d) => (out += d));
-    c.stderr.on('data', (d) => { err += d; process.stderr.write(d); });
-    c.on('error', () => resolve({ out, stderr: err, code: -1, timedOut }));
-    c.on('close', (code) => {
-      clearTimeout(t);
-      resolve({ out, stderr: err, code: code ?? -1, timedOut });
-    });
-  });
-}
+
+/** The domain-wide scan of the report mailboxes (GAM walks every mailbox, whatever the query). */
+export const REPORT_SCAN_TIMEOUT_MS = 1_800_000;
+/** One reported message's body. */
+export const REPORT_BODY_TIMEOUT_MS = 120_000;
 
 function splitCsv(line: string): string[] {
   const out: string[] = [];
@@ -110,36 +93,24 @@ export async function run(opts: { days?: number } = {}) {
     'domains_ns', s.domains.staff, 'print', 'messages',
     'query', query, 'headers', 'From,To,Subject,Date'
   ];
-  // Retry a TRANSIENT failure (a momentary 401/Invalid Credentials, a rate limit, a 5xx) a
-  // couple of times before giving up. A single such blip on one 30-minute cycle used to record
-  // the whole ingest as failed; the data was readable seconds later. A deterministic failure is
-  // not retried (see isTransientGamError) — it still fails loudly below, immediately.
-  let scan = await gam(s.gamPath, scanArgs);
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    if (gamCompleted(scan.code, scan.timedOut, scan.stderr)) break;
-    if (scan.timedOut || !isTransientGamError(scan.stderr)) break;
-    const waitMs = attempt * 5000;
-    console.warn(
-      `report scan: transient GAM error (exit ${scan.code}) — retry ${attempt}/2 after ${waitMs / 1000}s`
-    );
-    await new Promise((r) => setTimeout(r, waitMs));
-    scan = await gam(s.gamPath, scanArgs);
-  }
-
+  // gamRead retries a TRANSIENT failure (a momentary 401/Invalid Credentials, a rate limit, a
+  // 5xx) twice, 5 s and then 10 s later, before giving up. A single such blip on one 30-minute
+  // cycle used to record the whole ingest as failed; the data was readable seconds later. A
+  // deterministic failure or a timeout is not retried (see isTransientGamError).
+  //
   // A scan that did not finish is NOT "no reports". GAM aborting (a disabled mailbox, a quota
   // error, a timeout) returns the same zero rows as a genuinely quiet week, and the ingest used
   // to print "no reports found" either way — the founding incident of this codebase, rebuilt in
-  // the one job whose silence means "nobody is being protected". Fail loudly instead, so the
+  // the one job whose silence means "nobody is being protected". gamRead THROWS instead, so the
   // scheduler records lastOk=false and it shows as a failed ingest rather than an all-clear.
-  if (!gamCompleted(scan.code, scan.timedOut, scan.stderr)) {
-    throw new Error(
-      `report scan did not complete — GAM ${scan.timedOut ? 'timed out' : `exited ${scan.code}`}` +
-        `: ${scan.stderr.trim().split('\n').slice(-2).join(' ').slice(0, 300)}. ` +
-        'This is NOT "no reports" — the scan could not be read.'
-    );
+  let scanOut: string;
+  try {
+    scanOut = await gamRead(s.gamPath, scanArgs, { label: 'report scan', timeoutMs: REPORT_SCAN_TIMEOUT_MS, echoStderr: true });
+  } catch (e) {
+    throw new Error(`${errText(e, 600)} This is NOT "no reports" — the scan could not be read.`);
   }
 
-  const lines = scan.out.split(/\r?\n/).filter(Boolean);
+  const lines = scanOut.split(/\r?\n/).filter(Boolean);
   if (lines.length < 2) {
     console.log('no reports found');
     return { created: 0, backfilled: 0, suppressed: 0, skipped: 0, createdIds: [] as string[] };
@@ -171,10 +142,21 @@ export async function run(opts: { days?: number } = {}) {
 
     // The expensive call. Only for reports we have no body for. Best-effort per message: a
     // single body that will not fetch leaves that report without a body (re-fetched next run),
-    // which is a world apart from the whole scan silently returning nothing.
-    const body = (await gam(s.gamPath, [
-      'user', mailbox, 'show', 'messages', 'ids', msgId, 'showbody'
-    ], 120_000)).out;
+    // which is a world apart from the whole scan silently returning nothing. Only a fetch that
+    // completed is kept (0.1.37): a timed-out or failed one printed at most part of a body, and
+    // a part stored as the body would never be fetched again. A fetch that could not START (the run ledger could not
+    // record it, or the launcher refused the argument shape — e.g. a User column that is not a plain address) is the
+    // same: no body, logged, and the loop goes on — the reports already saved still get their new-report email.
+    let body = '';
+    try {
+      const fetched = await gamRaw(s.gamPath, ['user', mailbox, 'show', 'messages', 'ids', msgId, 'showbody'], REPORT_BODY_TIMEOUT_MS, {
+        echoStderr: true,
+        label: 'report body fetch'
+      });
+      body = !fetched.tooLarge && gamCompleted(fetched.code, fetched.timedOut, fetched.stderr) ? fetched.out : '';
+    } catch (e) {
+      console.warn(`report body fetch for ${msgId.slice(0, 80)} did not run (${errText(e, 300)}) — stored without a body, fetched again next run`);
+    }
 
     const parsed = parseReportBody(body, mailbox, [s.domains.staff, s.domains.students].filter(Boolean));
 
@@ -253,7 +235,7 @@ export async function run(opts: { days?: number } = {}) {
 
 // CLI entry point only. Importing this module (tick.ts does) must not run anything.
 if (process.argv[1]?.includes('ingest-reports')) {
-  run()
+  runByHand('ingest-reports', () => run())
     .then((r) => { if (r && typeof r !== 'string') console.log(JSON.stringify(r)); })
     .catch((e) => { console.error(e); process.exitCode = 1; })
     .finally(() => prisma.$disconnect());

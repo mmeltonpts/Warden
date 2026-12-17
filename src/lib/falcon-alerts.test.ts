@@ -15,7 +15,7 @@ const detection = {
   name: 'PShellDownloadRun',
   tactic: 'Execution',
   technique_id: 'T1059.001',
-  device: { hostname: 'LAB-PC-0123', device_id: 'a1b2c3d4', local_ip: '10.128.5.12' },
+  device: { hostname: 'LAB-PC-0123', device_id: 'a1b2c3d4', local_ip: '10.0.5.12' },
   user_name: 'LAB-PC-0123$',
   pattern_disposition_description: 'Prevention, operation blocked.',
   filename: 'powershell.exe',
@@ -67,7 +67,7 @@ describe('mapMailbox', () => {
 
 describe('extractHosts', () => {
   it('skips private addresses', () => {
-    expect(extractHosts('connect 10.128.4.19 and 192.168.4.41 and 198.51.100.76')).toEqual(['198.51.100.76']);
+    expect(extractHosts('connect 10.0.4.19 and 192.168.4.41 and 198.51.100.76')).toEqual(['198.51.100.76']);
   });
 });
 

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { NextRequest } from 'next/server';
-import { isPublicPath, middleware, PATH_HEADER, config } from './middleware';
+import { isPublicGet, isPublicPath, middleware, PATH_HEADER, config } from './middleware';
+import { TLS_CERT_DOWNLOAD_PATH } from './lib/tls-cert';
 
 // NextResponse.next({ request: { headers } }) hands overridden request headers to the server
 // as `x-middleware-request-<name>` response headers.
@@ -47,5 +48,28 @@ describe('fail-closed middleware: public paths', () => {
   it('does not treat a lookalike as public', () => {
     expect(isPublicPath('/loginhack')).toBe(false);
     expect(isPublicPath('/api/authhack')).toBe(false);
+  });
+});
+
+describe('fail-closed middleware: the public certificate download (0.1.33)', () => {
+  it('lets a cookie-less GET of exactly the certificate path through, path header stamped', () => {
+    const res = middleware(req('/api/tls/certificate', { [PATH_HEADER]: '/password' }));
+    expect(res.status).toBe(200);
+    expect(forwarded(res)).toBe('/api/tls/certificate');
+    expect(isPublicGet('GET', '/api/tls/certificate')).toBe(true);
+    expect(TLS_CERT_DOWNLOAD_PATH).toBe('/api/tls/certificate');
+  });
+
+  it('only GET, only the exact path: no other method, prefix, suffix or lookalike', () => {
+    for (const m of ['POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'get']) expect(isPublicGet(m, '/api/tls/certificate'), m).toBe(false);
+    for (const p of ['/api/tls', '/api/tls/', '/api/tls/certificate/', '/api/tls/certificate/x', '/api/tls/certificatex', '/api/tls/key', '/trust']) {
+      expect(isPublicGet('GET', p), p).toBe(false);
+      expect(isPublicPath(p), p).toBe(false);
+    }
+    const post = middleware(new NextRequest('http://localhost:3006/api/tls/certificate', { method: 'POST' }));
+    expect(post.status).toBe(401);
+    expect(middleware(req('/api/tls/certificate/x')).status).toBe(401);
+    // The page about it needs a session like every other page.
+    expect(middleware(req('/trust')).status).toBe(307);
   });
 });

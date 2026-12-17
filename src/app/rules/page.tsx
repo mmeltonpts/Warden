@@ -5,6 +5,7 @@ import { prisma } from '@/lib/db';
 import { fmtTs } from '@/lib/time';
 import { PendingButton } from '@/components/PendingButton';
 import { ShieldCheck } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -63,7 +64,7 @@ export default async function RulesPage({ searchParams }: { searchParams: Promis
       <header>
         <div className="flex items-center gap-2">
           <ShieldCheck size={18} />
-          <h1 className="text-lg font-semibold">Rules</h1>
+          <h1 className="flex items-center gap-1.5 text-lg font-semibold">Rules <HelpTip id="page.rules" /></h1>
         </div>
         <p className="text-sm text-text-muted">
           Gateway / mail-flow rules that stop a campaign at the edge — the fix when blocking

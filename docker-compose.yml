@@ -38,6 +38,13 @@ x-warden: &warden
     # 1 lets an ADMIN remove a built-in protected subject ([Phish Alert], DO NOT OPEN, Phishing
     # Alert, Heads Up) from Settings, for a lure whose subject contains one. Unset keeps them.
     WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS: ${WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS:-}
+    # The gate on AUTOMATIC suspension by the data-export watch (which runs in the scheduler).
+    # Unless this is 1, its suspend mode only records "would suspend" and alerts. Same class of
+    # host-only gate as the two above — never a console setting. The ceilings are blank = the
+    # built-in defaults: 2 automatic suspensions an hour, 5 a day.
+    WARDEN_ALLOW_AUTOCONTAIN: ${WARDEN_ALLOW_AUTOCONTAIN:-0}
+    WARDEN_AUTOCONTAIN_MAX_PER_HOUR: ${WARDEN_AUTOCONTAIN_MAX_PER_HOUR:-}
+    WARDEN_AUTOCONTAIN_MAX_PER_DAY: ${WARDEN_AUTOCONTAIN_MAX_PER_DAY:-}
   volumes:
     - warden-data:/var/lib/warden     # GAM credentials, Claude login, job logs
   depends_on:

@@ -12,28 +12,60 @@
  * Depends on student sign-in scanning being on (Sign-in risk tab), which is what stores
  * student login events in the first place.
  */
-import { spawnSync } from 'node:child_process';
 import { PrismaClient } from '@prisma/client';
 import { getSettings } from '../src/lib/settings';
-import { assertGamPath } from '../src/lib/gam';
+import { gamRaw, type GamRawResult } from '../src/lib/gam-read';
+import { isGamShapeRefused } from '../src/lib/gam-target';
 import { errText } from '../src/lib/errors';
+import { runByHand } from './cli-context';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
 import { parseBuildingMap, buildingAdminFor, duringSchoolHours } from '../src/lib/verify';
 
 const prisma = new PrismaClient();
 
-/** Directory building + OU for a student, from GAM. One quick per-student read. */
-function directoryInfo(gamPath: string, email: string): { ou: string | null; building: string | null } {
-  // gamPath is an ADMIN-editable setting; a refused path THROWS and fails the run, rather than
-  // queueing notices with no building as though the directory had none.
-  assertGamPath(gamPath);
-  const r = spawnSync(gamPath, ['info', 'user', email, 'fields', 'orgunitpath,organizations'], {
-    encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024
-  });
-  const out = r.stdout ?? '';
+/** One student's directory read: GAM is stopped after this long. */
+export const DIRECTORY_READ_TIMEOUT_MS = 30_000;
+/** A directory record is a few KB; more than this is not one. */
+export const DIRECTORY_READ_MAX_BYTES = 4 * 1024 * 1024;
+
+export type DirectoryInfo = { ok: true; ou: string | null; building: string | null } | { ok: false; why: string };
+
+/** The OU and building out of `gam info user <m> fields orgunitpath,organizations` output. Pure. */
+export function parseDirectoryInfo(out: string): { ou: string | null; building: string | null } {
   const ou = out.match(/Google Org Unit Path:\s*(.+)/)?.[1]?.trim() ?? null;
   const building = out.match(/location:\s*(.+)/i)?.[1]?.trim() ?? null;
   return { ou, building };
+}
+
+/**
+ * Directory building + OU for a student, from GAM. One quick per-student read, through gamRaw (the GAM run ledger;
+ * async — it used to block the event loop with spawnSync).
+ *
+ * A read that did not complete is `ok: false`, NEVER "no OU": before 0.1.37 the exit status was ignored, so a failed
+ * read queued the notice with no OU and no building — routed to nobody, as though the directory had none. The caller
+ * skips that student, counts it and fails the run. gamPath is an ADMIN-editable setting: a refused path, or a run the
+ * GAM run ledger cannot record, REJECTS and fails the whole run rather than queueing anything.
+ */
+export async function directoryInfo(gamPath: string, email: string): Promise<DirectoryInfo> {
+  let r: GamRawResult;
+  try {
+    r = await gamRaw(gamPath, ['info', 'user', email, 'fields', 'orgunitpath,organizations'], DIRECTORY_READ_TIMEOUT_MS, {
+      maxBytes: DIRECTORY_READ_MAX_BYTES,
+      label: 'studentvpn: directory read'
+    });
+  } catch (e) {
+    // An address GAM could not be given safely (gam-target refuses it): this student only, not the run.
+    if (isGamShapeRefused(e)) return { ok: false, why: errText(e, 200) };
+    throw e;
+  }
+  if (r.timedOut) return { ok: false, why: `GAM timed out after ${DIRECTORY_READ_TIMEOUT_MS / 1000}s` };
+  if (r.spawnError) return { ok: false, why: `GAM could not be started (${r.spawnError})` };
+  if (r.tooLarge) return { ok: false, why: `GAM printed more than ${DIRECTORY_READ_MAX_BYTES / (1024 * 1024)} MB` };
+  if (r.code !== 0) {
+    const tail = r.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? '';
+    return { ok: false, why: `GAM exited ${r.code}${tail ? `: ${tail}` : ''}` };
+  }
+  return { ok: true, ...parseDirectoryInfo(r.out) };
 }
 
 async function main(): Promise<string> {
@@ -59,8 +91,10 @@ async function main(): Promise<string> {
   });
 
   const netClass = new Map<string, { anon: boolean; org: string | null }>();
-  const dirCache = new Map<string, { ou: string | null; building: string | null }>();
+  const dirCache = new Map<string, DirectoryInfo>();
   let queued = 0;
+  /** Students whose directory read failed this run: their sign-ins are not queued (and are read again next run). */
+  const unread = new Map<string, string>();
   const forAdmin = new Map<string, number>();
 
   for (const e of events) {
@@ -83,7 +117,13 @@ async function main(): Promise<string> {
     if (cfg.schoolHoursOnly && !school) continue;
 
     let dir = dirCache.get(e.mailbox);
-    if (!dir) { dir = directoryInfo(s.gamPath, e.mailbox); dirCache.set(e.mailbox, dir); }
+    if (!dir) { dir = await directoryInfo(s.gamPath, e.mailbox); dirCache.set(e.mailbox, dir); }
+    if (!dir.ok) {
+      // Skip, never queue with "no OU": the notice would go to no administrator. Read again next run.
+      if (!unread.has(e.mailbox)) console.error(`studentvpn: ${e.mailbox}: the directory could not be read — ${dir.why}`);
+      unread.set(e.mailbox, dir.why);
+      continue;
+    }
     const adminEmail = buildingAdminFor(dir.ou, map);
 
     await prisma.wardenStudentVpnNotice.create({
@@ -105,11 +145,19 @@ async function main(): Promise<string> {
   }
 
   const routed = [...forAdmin.entries()].map(([a, n]) => `${a}:${n}`).join(', ');
-  return `queued ${queued}${routed ? ` (${routed})` : ''}`;
+  const summary = `queued ${queued}${routed ? ` (${routed})` : ''}`;
+  // A failed read is a failed run (the scheduler's banner), never a quiet "queued N".
+  if (unread.size) {
+    throw new Error(
+      `the directory could not be read for ${unread.size} student(s), so their VPN sign-ins were not queued; they are ` +
+        `read again next run (first: ${[...unread.values()][0]}) [run: ${summary}]`
+    );
+  }
+  return summary;
 }
 
 if (require.main === module) {
-  main().then((r) => console.log(r)).catch((e) => { console.error(errText(e)); process.exitCode = 1; }).finally(() => prisma.$disconnect());
+  runByHand('queue-student-vpn', () => main()).then((r) => console.log(r)).catch((e) => { console.error(errText(e)); process.exitCode = 1; }).finally(() => prisma.$disconnect());
 }
 
 export { main as runQueueStudentVpn };

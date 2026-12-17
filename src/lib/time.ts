@@ -74,6 +74,24 @@ export function fmtDate(d: Date | string | number | null | undefined, tz?: strin
   return dt ? parts(dt, tz, 'date') : '';
 }
 
+/**
+ * The calendar date ("2026-10-04") and the hour (0-23) in the district's zone — for "once a day, after
+ * hour H" decisions (the needs-a-human digest). A bad zone degrades to the host zone, as everywhere here.
+ */
+export function localDayHour(d: Date, tz?: string): { date: string; hour: number } {
+  const zone = tz || defaultTz() || undefined;
+  const opts: Intl.DateTimeFormatOptions = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' };
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-CA', { ...opts, timeZone: zone });
+  } catch {
+    fmt = new Intl.DateTimeFormat('en-CA', opts);
+  }
+  const p = Object.fromEntries(fmt.formatToParts(d).map((x) => [x.type, x.value]));
+  const hour = Number(p.hour) % 24;
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number.isFinite(hour) ? hour : d.getHours() };
+}
+
 /** "17:40 CDT" in the district's zone — for compact inline spots where the date is implied. */
 export function fmtClock(d: Date | string | number | null | undefined, tz?: string): string {
   const dt = toDate(d);

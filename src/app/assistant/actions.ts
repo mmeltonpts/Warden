@@ -43,7 +43,10 @@ export async function askAction(prompt: string, userContext = ''): Promise<Assis
   if (level === 'read' || level === 'investigate') {
     const snap = await buildAssistantContext(prisma, {
       staffDomain: s.domains.staff,
-      studentDomain: s.domains.students
+      studentDomain: s.domains.students,
+      // Scheduler health (a stopped or hung scheduler, stuck / overdue / failing jobs) is part of the
+      // snapshot, so the Assistant never calls an area all-clear that nothing is scanning.
+      settings: s
     }).catch(() => '');
     if (level === 'investigate') {
       context = `${snap}\n\n(You may offer a read-only mailbox SCAN: propose a safe scope query and the operator can run it with one click.)${context ? `\n\n${context}` : ''}`;

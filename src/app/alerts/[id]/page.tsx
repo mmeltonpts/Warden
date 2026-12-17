@@ -12,6 +12,7 @@ import {
   triageErrorText
 } from '@/lib/triage-guards';
 import { ArrowLeft, TriangleAlert, ExternalLink } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -195,7 +196,7 @@ export default async function AlertDetail({
           <span className={`pill ${SEVERITY_PILL[alert.severity ?? ''] ?? 'pill-muted'}`}>
             {alert.severity ?? '—'}
           </span>
-          <h1 className="text-lg font-semibold">{alert.type}</h1>
+          <h1 className="flex items-center gap-1.5 text-lg font-semibold">{alert.type} <HelpTip id="page.alert" /></h1>
           <span className="pill pill-muted">{alert.state.replace(/_/g, ' ').toLowerCase()}</span>
         </div>
         {alert.subject && <p className="break-words text-sm">{alert.subject}</p>}
@@ -283,6 +284,7 @@ export default async function AlertDetail({
                 </button>
               </form>
             ))}
+          <HelpTip id="states.alerts" />
         </div>
       )}
 

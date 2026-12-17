@@ -14,12 +14,15 @@
  * Read-only against Google unless --send is passed.
  */
 import { PrismaClient } from '@prisma/client';
-import { spawn } from 'node:child_process';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
-import { assertGamPath, gamPathReason } from '../src/lib/gam';
+import { gamPathReason } from '../src/lib/gam';
+import { gamRaw, stderrTail } from '../src/lib/gam-read';
 import { errText } from '../src/lib/errors';
+import { appEnvSnapshot } from '../src/lib/app-env';
+import { destructiveGate, appEnvGateNotice } from '../src/lib/host-gate';
 import { sendMail } from '../src/lib/mailer';
 import { kb4Health } from '../src/lib/knowbe4';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
 const SEND = process.argv.includes('--send');
@@ -28,30 +31,33 @@ type State = 'ok' | 'fail' | 'warn' | 'skip';
 const rows: Array<{ state: State; name: string; detail: string }> = [];
 const add = (state: State, name: string, detail: string) => rows.push({ state, name, detail });
 
-function gam(gamPath: string, args: string[], timeoutMs = 90_000): Promise<string> {
-  return new Promise((resolve) => {
-    // gamPath is an ADMIN-editable setting: never spawn it unless it is the installed GAM. The
-    // reason comes back as an ERROR line, which the GAM auth row reports as a failure.
-    try {
-      assertGamPath(gamPath);
-    } catch (e) {
-      resolve(`ERROR: ${errText(e)}`);
-      return;
-    }
-    let out = '';
-    const c = spawn(gamPath, args);
-    const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);
-    c.stdout.on('data', (d) => (out += d));
-    c.stderr.on('data', (d) => (out += d));
-    c.on('error', (e) => resolve(`ERROR: ${e.message}`));
-    c.on('close', () => {
-      clearTimeout(t);
-      resolve(out);
-    });
-  });
+/** Each preflight GAM read's kill timer. */
+export const PREFLIGHT_GAM_TIMEOUT_MS = 90_000;
+/** `info domain` / `info group` print a few KB. */
+const PREFLIGHT_GAM_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * One GAM read for a check, through gamRaw (src/lib/gam-read.ts — the GAM run ledger, both streams drained, the
+ * timer cleared on every way out; 0.1.37 replaced the private spawn here, whose timer outlived a spawn error). `text`
+ * is stdout and stderr merged in arrival order, as before, which the checks below read for GAM's own words. A run
+ * that did not finish — a refused path, a run the ledger could not record (so GAM never started), a spawn error, the
+ * timeout, an over-size output — is an `ERROR: …` line and `code` -1: before, a killed GAM handed back whatever it had
+ * printed, which could read as a pass.
+ */
+async function gam(gamPath: string, args: string[], timeoutMs = PREFLIGHT_GAM_TIMEOUT_MS): Promise<{ text: string; code: number }> {
+  try {
+    const r = await gamRaw(gamPath, args, timeoutMs, { maxBytes: PREFLIGHT_GAM_MAX_BYTES, mergeStderr: true, label: `preflight: gam ${args.slice(0, 2).join(' ')}` });
+    if (r.spawnError) return { text: `ERROR: ${r.spawnError}`, code: -1 };
+    if (r.timedOut) return { text: `ERROR: GAM timed out after ${timeoutMs / 1000}s${stderrTail(r.out) ? ` (${stderrTail(r.out)})` : ''}`, code: -1 };
+    if (r.tooLarge) return { text: `ERROR: GAM printed more than ${PREFLIGHT_GAM_MAX_BYTES / (1024 * 1024)} MB`, code: -1 };
+    return { text: r.out, code: r.code };
+  } catch (e) {
+    return { text: `ERROR: ${errText(e)}`, code: -1 };
+  }
 }
 
 async function main() {
+  rows.length = 0;
   const s = await getSettings(prisma);
 
   // ── database ───────────────────────────────────────────────────────────────
@@ -71,9 +77,9 @@ async function main() {
   if (pathWhy) {
     add('fail', 'GAM auth', `GAM did not run — ${pathWhy}`);
   } else {
-    const dom = await gam(s.gamPath, ['info', 'domain']);
-    if (/ERROR|No Client Access|Not Found/i.test(dom) || !dom.trim()) {
-      add('fail', 'GAM auth', dom.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 160));
+    const { text: dom, code } = await gam(s.gamPath, ['info', 'domain']);
+    if (code !== 0 || /ERROR|No Client Access|Not Found/i.test(dom) || !dom.trim()) {
+      add('fail', 'GAM auth', dom.split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 160) || `GAM exited ${code}`);
     } else {
       gamOk = true;
       const m = dom.match(/Customer ID:\s*(\S+)/i);
@@ -93,11 +99,14 @@ async function main() {
       add('skip', `Report group ${a}`, 'not checked — GAM auth failed above');
       continue;
     }
-    const g = await gam(s.gamPath, ['info', 'group', a]);
+    const { text: g, code } = await gam(s.gamPath, ['info', 'group', a]);
     if (/^ERROR: /.test(g)) {
       add('fail', `Report group ${a}`, `could not check: ${g.slice(7, 167)}`);
     } else if (/Does not exist|ERROR|not found/i.test(g)) {
       add('fail', `Report group ${a}`, 'does not exist — the PAB would be delivering nowhere');
+    } else if (code !== 0) {
+      // A failed read is not "the group exists": say what GAM said.
+      add('fail', `Report group ${a}`, `could not check: GAM exited ${code}${g.trim() ? ` — ${g.split('\n').filter(Boolean).slice(-1)[0].slice(0, 140)}` : ''}`);
     } else {
       const members = (g.match(/Members:\s*(\d+)/i) ?? [])[1];
       const post = /whoCanPostMessage:\s*(\S+)/i.exec(g)?.[1] ?? '';
@@ -190,11 +199,18 @@ async function main() {
   }
 
   // ── destructive gate ───────────────────────────────────────────────────────
-  const destructive = process.env.WARDEN_ALLOW_DESTRUCTIVE === '1';
-  add(destructive ? 'ok' : 'warn', 'Sweep gate',
-    destructive
+  // This process's environment (only the web unit's own when run there) AND the application's env
+  // files, which the warden user can write: a gate variable in one of them closes the gate.
+  const snap = appEnvSnapshot({ fresh: true });
+  const gate = destructiveGate(process.env, snap);
+  add(gate.allowed ? 'ok' : gate.closedBy === 'app-env' ? 'fail' : 'warn', 'Sweep gate',
+    gate.allowed
       ? 'ENABLED — sweeps will execute'
-      : 'disabled — scope and verify work, every sweep is refused');
+      : gate.closedBy === 'app-env'
+        ? `REFUSED — ${gate.reason}`
+        : 'disabled — scope and verify work, every sweep is refused');
+  const notice = appEnvGateNotice(snap, process.env);
+  add(notice ? 'fail' : 'ok', 'Host gates outside .env', notice ?? 'no host-gate variable in the application\'s .env files');
 
   // ── output ─────────────────────────────────────────────────────────────────
   const MARK: Record<State, string> = { ok: ' ok ', fail: 'FAIL', warn: 'warn', skip: 'skip' };
@@ -207,9 +223,14 @@ async function main() {
   if (fails) process.exitCode = 1;
 }
 
-main()
-  .catch((e) => {
-    console.error(e);
-    process.exitCode = 1;
-  })
-  .finally(() => prisma.$disconnect());
+// CLI entry point only. Importing this module (the tests do) runs nothing.
+if (process.argv[1]?.includes('preflight')) {
+  runByHand('preflight', () => main())
+    .catch((e) => {
+      console.error(e);
+      process.exitCode = 1;
+    })
+    .finally(() => prisma.$disconnect());
+}
+
+export { main as runPreflight };

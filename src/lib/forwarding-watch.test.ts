@@ -5,7 +5,9 @@ import {
   parseDelegates,
   parseActiveForward,
   itemReasons,
-  reappearance
+  reappearance,
+  removedByWarden,
+  cameBackAfterRemoval
 } from './forwarding-watch';
 
 const DOMAINS = ['example.edu', 'student.example.edu'];
@@ -101,14 +103,49 @@ describe('itemReasons', () => {
  */
 describe('reappearance — a scheduled scan never moves a confirmed verdict', () => {
   it('re-raises a returning external item as NEW', () => {
-    expect(reappearance({ active: false, state: 'BENIGN' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW' });
-    expect(reappearance({ active: false, state: 'INVESTIGATING' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW' });
+    expect(reappearance({ active: false, state: 'BENIGN' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW', afterRemoval: false });
+    expect(reappearance({ active: false, state: 'INVESTIGATING' }, true)).toEqual({ reappeared: true, held: false, state: 'NEW', afterRemoval: false });
   });
   it('keeps a confirmed verdict, but still surfaces the return', () => {
-    expect(reappearance({ active: false, state: 'CONFIRMED_COMPROMISE' }, true)).toEqual({ reappeared: true, held: true, state: null });
+    expect(reappearance({ active: false, state: 'CONFIRMED_COMPROMISE' }, true)).toEqual({ reappeared: true, held: true, state: null, afterRemoval: false });
   });
   it('leaves a still-present or internal item alone', () => {
-    expect(reappearance({ active: true, state: 'NEW' }, true)).toEqual({ reappeared: false, held: false, state: null });
-    expect(reappearance({ active: false, state: 'BENIGN' }, false)).toEqual({ reappeared: false, held: false, state: null });
+    expect(reappearance({ active: true, state: 'NEW' }, true)).toEqual({ reappeared: false, held: false, state: null, afterRemoval: false });
+    expect(reappearance({ active: false, state: 'BENIGN' }, false)).toEqual({ reappeared: false, held: false, state: null, afterRemoval: false });
+  });
+});
+
+/**
+ * Roadmap R5: an item an operator removed with the Remove button on /forwarding (remediatedAt set,
+ * read back gone) that the watch sees again was put back — the "attacker re-adds" shape. It comes
+ * back NEW and is surfaced in the digest, even when its destination is internal.
+ */
+describe('reappearance after Warden removed it', () => {
+  const seen = new Date('2026-11-20T10:00:00Z');
+  const removed = new Date('2026-11-20T11:00:00Z');
+  const later = new Date('2026-11-21T10:00:00Z');
+
+  it('an external item removed by Warden and re-added comes back NEW, marked afterRemoval', () => {
+    expect(reappearance({ active: false, state: 'BENIGN', lastSeen: seen, remediatedAt: removed }, true))
+      .toEqual({ reappeared: true, held: false, state: 'NEW', afterRemoval: true });
+  });
+  it('an INTERNAL item removed by Warden and re-added comes back NEW too', () => {
+    expect(reappearance({ active: false, state: 'BENIGN', lastSeen: seen, remediatedAt: removed }, false))
+      .toEqual({ reappeared: true, held: false, state: 'NEW', afterRemoval: true });
+  });
+  it('a confirmed verdict removed by Warden is still held, and still surfaced', () => {
+    expect(reappearance({ active: false, state: 'CONFIRMED_COMPROMISE', lastSeen: seen, remediatedAt: removed }, false))
+      .toEqual({ reappeared: true, held: true, state: null, afterRemoval: true });
+  });
+  it('an old removal followed by a natural disappearance is not "after removal"', () => {
+    // Removed by Warden at `removed`, came back (lastSeen `later`), then went away on its own.
+    expect(removedByWarden({ active: false, lastSeen: later, remediatedAt: removed })).toBe(false);
+    expect(reappearance({ active: false, state: 'BENIGN', lastSeen: later, remediatedAt: removed }, false))
+      .toEqual({ reappeared: false, held: false, state: null, afterRemoval: false });
+  });
+  it('cameBackAfterRemoval: active again, last seen after the removal', () => {
+    expect(cameBackAfterRemoval({ active: true, lastSeen: later, remediatedAt: removed })).toBe(true);
+    expect(cameBackAfterRemoval({ active: false, lastSeen: seen, remediatedAt: removed })).toBe(false);
+    expect(cameBackAfterRemoval({ active: true, lastSeen: later, remediatedAt: null })).toBe(false);
   });
 });

@@ -4,6 +4,8 @@
  * Every case below is a sign-in that actually happened. Two were genuine account
  * takeovers; the rest are the noise that a naive rule flagged instead. If a change to
  * the scoring stops separating these, it is wrong regardless of how reasonable it looks.
+ * The addresses are documentation ranges (RFC 5737, and RFC 3849 for IPv6),
+ * never the real ones; the ASNs, regions, challenges and verdicts are what happened.
  */
 import { describe, it, expect } from 'vitest';
 import { buildBaseline, assessRisk, ipPrefix, FLAG_THRESHOLD, type RawLoginEvent } from './baseline';
@@ -21,7 +23,7 @@ function normalHistory(mailbox: string): RawLoginEvent[] {
     });
     out.push({
       mailbox, ts: at(`2026-09-${day}T23:30:00Z`), eventName: 'login_success',
-      ip: '50.102.9.94', asn: '5650', geo: 'US-IN', challenge: 'password', suspicious: false
+      ip: '2001:db8:10::94', asn: '5650', geo: 'US-IN', challenge: 'password', suspicious: false
     });
   }
   return out;
@@ -34,8 +36,8 @@ describe('ipPrefix', () => {
   });
 
   it('learns v6 on the /48 — consumer IPv6 rotates low bits every reconnect', () => {
-    expect(ipPrefix('2600:387:15:2c17:0:0:0:1')).toBe('2600:387:15::/48');
-    expect(ipPrefix('2600:387:15:2c17:abcd:ef01:2345:6789')).toBe('2600:387:15::/48');
+    expect(ipPrefix('2001:db8:15:2c17:0:0:0:1')).toBe('2001:db8:15::/48');
+    expect(ipPrefix('2001:db8:15:2c17:abcd:ef01:2345:6789')).toBe('2001:db8:15::/48');
   });
 
   it('tolerates junk', () => {
@@ -101,7 +103,7 @@ describe('real incidents — must flag', () => {
     const baseline = buildBaseline(mailbox, normalHistory(mailbox));
     const r = assessRisk(
       { mailbox, ts: at('2026-09-22T18:48:46Z'), eventName: 'login_success',
-        ip: '167.89.225.47', asn: '40317', geo: 'US-TX',
+        ip: '192.0.2.47', asn: '40317', geo: 'US-TX',
         challenge: 'password idv_preregistered_phone', suspicious: true },
       baseline
     );
@@ -117,7 +119,7 @@ describe('real noise — must NOT flag', () => {
     const baseline = buildBaseline(mailbox, normalHistory(mailbox));
     const r = assessRisk(
       { mailbox, ts: at('2026-09-15T03:05:29Z'), eventName: 'login_success',
-        ip: '2600:1015:b20b:ba78::1', asn: '6167', geo: 'US-IN',
+        ip: '2001:db8:6167:ba78::1', asn: '6167', geo: 'US-IN',
         challenge: 'password passkey', suspicious: true },
       baseline
     );
@@ -132,14 +134,14 @@ describe('real noise — must NOT flag', () => {
     for (let d = 1; d <= 6; d++) {
       history.push({
         mailbox, ts: at(`2026-09-0${d}T02:00:00Z`), eventName: 'login_success',
-        ip: '50.102.12.114', asn: '13428', geo: 'US-IN',
+        ip: '192.0.2.114', asn: '13428', geo: 'US-IN',
         challenge: 'password device_prompt', suspicious: false
       });
     }
     const baseline = buildBaseline(mailbox, history);
     const r = assessRisk(
       { mailbox, ts: at('2026-09-18T02:19:14Z'), eventName: 'login_success',
-        ip: '50.102.12.114', asn: '13428', geo: 'US-IN',
+        ip: '192.0.2.114', asn: '13428', geo: 'US-IN',
         challenge: 'password device_prompt', suspicious: false },
       baseline
     );
@@ -152,7 +154,7 @@ describe('real noise — must NOT flag', () => {
     const baseline = buildBaseline(mailbox, normalHistory(mailbox));
     const r = assessRisk(
       { mailbox, ts: at('2026-09-22T22:01:19Z'), eventName: 'login_success',
-        ip: '50.102.9.94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
+        ip: '2001:db8:10::94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
         sensitive: 'Allowing an app access to Google data' },
       baseline
     );
@@ -185,13 +187,34 @@ describe('OAuth app grants resolved at sign-in', () => {
     const baseline = buildBaseline(mailbox, normalHistory(mailbox));
     const r = assessRisk(
       { mailbox, ts: at('2026-10-05T16:26:22Z'), eventName: 'login_success',
-        ip: '50.102.9.94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
+        ip: '2001:db8:10::94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
         sensitive: 'Allowing an app access to Google data' },
       baseline, [], null, FLAG_THRESHOLD, ['US'],
-      { name: 'Adobe Acrobat Reader for PDF', mailAccess: false }
+      { name: 'Adobe Acrobat Reader for PDF', mailAccess: false, scopes: ['openid', 'https://www.googleapis.com/auth/userinfo.email'] }
     );
     expect(r.flag).toBe(false);
-    expect(r.reasons.some((x) => /Adobe Acrobat Reader for PDF.*sign-in\/identity only/.test(x))).toBe(true);
+    expect(r.reasons).toContain(
+      'App granted access at this sign-in: Adobe Acrobat Reader for PDF — sign-in/identity only (scopes: openid https://www.googleapis.com/auth/userinfo.email)'
+    );
+  });
+
+  it('a read-only mail grant scores like any mail grant (review G5); Drive is named but scores 0 until measured', () => {
+    const mailbox = 'reader.user@example.edu';
+    const baseline = buildBaseline(mailbox, normalHistory(mailbox));
+    const at0 = { mailbox, ts: at('2026-10-05T16:26:22Z'), eventName: 'login_success', ip: '2001:db8:10::94', asn: '5650', geo: 'US-IN',
+      challenge: 'none', suspicious: false, sensitive: 'Allowing an app access to Google data' } as const;
+    const read = assessRisk({ ...at0 }, baseline, [], null, FLAG_THRESHOLD, ['US'],
+      { name: 'Quiet Reader', mailAccess: true, scopes: ['https://www.googleapis.com/auth/gmail.readonly'] });
+    expect(read.score).toBe(45);
+    expect(read.reasons).toContain('App granted mail access at this sign-in: Quiet Reader — can read every email (a mail client like Outlook is normal; an unfamiliar name is not)');
+    const admin = assessRisk({ ...at0 }, baseline, [], null, FLAG_THRESHOLD, ['US'],
+      { name: 'Example Console', mailAccess: false, scopes: ['https://www.googleapis.com/auth/admin.directory.user'] });
+    expect(admin.score).toBe(45);
+    expect(admin.reasons.some((x) => /^App granted admin or cloud access at this sign-in: Example Console — has admin or cloud access/.test(x))).toBe(true);
+    const drive = assessRisk({ ...at0 }, baseline, [], null, FLAG_THRESHOLD, ['US'],
+      { name: 'Drive Copier', mailAccess: false, scopes: ['openid', 'https://www.googleapis.com/auth/drive.readonly'] });
+    expect(drive.score).toBe(0);
+    expect(drive.reasons).toContain('App granted access at this sign-in: Drive Copier — can read every Drive file; not scored (scopes: https://www.googleapis.com/auth/drive.readonly)');
   });
 
   it('a mail-capable grant scores and flags once a single other signal corroborates it', () => {
@@ -213,7 +236,7 @@ describe('OAuth app grants resolved at sign-in', () => {
     const baseline = buildBaseline(mailbox, normalHistory(mailbox));
     const r = assessRisk(
       { mailbox, ts: at('2026-10-05T16:26:22Z'), eventName: 'login_success',
-        ip: '50.102.9.94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
+        ip: '2001:db8:10::94', asn: '5650', geo: 'US-IN', challenge: 'none', suspicious: false,
         sensitive: 'Allowing an app access to Google data' },
       baseline, [], null, FLAG_THRESHOLD, ['US'],
       { name: 'Microsoft Outlook', mailAccess: true }
@@ -247,7 +270,7 @@ describe('ambiguous cases keep the human in the loop', () => {
     };
     const suspect: RawLoginEvent = {
       mailbox, ts: at('2026-09-22T19:21:41Z'), eventName: 'login_success',
-      ip: '2600:387:15:2c17::1', asn: '7018', geo: 'US-TX',
+      ip: '2001:db8:7018:2c17::1', asn: '7018', geo: 'US-TX',
       challenge: 'password device_prompt', suspicious: true
     };
     const r = assessRisk(suspect, baseline, [onNetwork, suspect]);
@@ -275,7 +298,7 @@ describe('network classification — consumer VPN is not hosting', () => {
     mailbox,
     ts: at('2026-09-24T14:05:00Z'),
     eventName: 'login_success',
-    ip: '104.28.51.9',
+    ip: '198.51.100.9',
     asn: '13335',
     geo: 'US-IL',
     challenge: 'none',
@@ -516,5 +539,25 @@ describe('null-baseline damping (brand-new mailbox)', () => {
     // Raw 50 (foreign) -> x0.6 = 30: kept as an advisory finding, not escalated.
     expect(r.score).toBeLessThan(FLAG_THRESHOLD);
     expect(r.reasons.some((x) => /No baseline yet/.test(x))).toBe(true);
+  });
+});
+
+import { isDatacenterAsn } from './baseline';
+
+describe('isDatacenterAsn (0.1.32, display and bulk-close hold only)', () => {
+  it('matches the hosting list in the stored and printed forms', () => {
+    expect(isDatacenterAsn('174')).toBe(true);
+    expect(isDatacenterAsn('AS13335')).toBe(true);
+    expect(isDatacenterAsn(' as9009 ')).toBe(true);
+    expect(isDatacenterAsn('063023')).toBe(true);
+  });
+  it('is false for a carrier, a missing value or anything that is not an ASN number', () => {
+    expect(isDatacenterAsn('21928')).toBe(false);
+    expect(isDatacenterAsn(null)).toBe(false);
+    expect(isDatacenterAsn(undefined)).toBe(false);
+    expect(isDatacenterAsn('')).toBe(false);
+    expect(isDatacenterAsn('AS')).toBe(false);
+    expect(isDatacenterAsn('174x')).toBe(false);
+    expect(isDatacenterAsn('1 74')).toBe(false);
   });
 });

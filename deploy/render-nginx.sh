@@ -4,8 +4,18 @@
 #
 #   sudo ./deploy/render-nginx.sh
 #
-# Called by install.sh, setup-tls.sh and the deploy script. Refuses to install a config
-# that fails `nginx -t`, so a bad answer never takes a working console offline.
+# Called by install.sh and setup-tls.sh, which a person runs as root from a tree root owns.
+# Refuses to install a config that fails `nginx -t`, so a bad answer never takes a working
+# console offline.
+#
+# The agent deploy path does NOT run this file since 0.1.31: deploy/grant-deploy.sh copies it
+# (with conf.sh and the template) INTO the root-owned /usr/local/sbin/warden-deploy, which runs
+# that copy. It is kept here, working and producing the same config, ONLY for deploy scripts
+# installed before 0.1.31 — they run the app tree's copy of this file as root until root
+# re-runs grant-deploy.sh. Do not delete or rename it, and do not change its output, until no
+# such host is left. Its only changes are in this comment. (The comment avoids spelling out that
+# path: this file is embedded in the 0.1.31 deploy script, and the Host posture page reads the
+# old script's code for it.)
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

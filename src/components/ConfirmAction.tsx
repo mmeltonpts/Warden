@@ -38,7 +38,8 @@ export function ConfirmAction({
   danger,
   confirmText,
   extraFields,
-  requireReason
+  requireReason,
+  option
 }: {
   action: (formData: FormData) => void | Promise<void>;
   /** Shown to the operator only; the server binds the target from the job, not from this. */
@@ -54,6 +55,11 @@ export function ConfirmAction({
   extraFields?: Record<string, string>;
   /** Require a non-empty reason, posted as `reason`, before the action can fire. */
   requireReason?: boolean;
+  /**
+   * One checkbox, posted as `name=1` when ticked and not at all when not — e.g. "also delete the
+   * saved forwarding address" on /forwarding. It starts at `defaultChecked` each time the dialog opens.
+   */
+  option?: { name: string; label: string; defaultChecked?: boolean };
 }) {
   const [open, setOpen] = useState(false);
   const [typed, setTyped] = useState('');
@@ -109,6 +115,12 @@ export function ConfirmAction({
                     className="w-full rounded border bg-bg-elevated px-3 py-2 text-sm"
                     placeholder="why this is being removed"
                   />
+                </label>
+              )}
+              {option && (
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" name={option.name} value="1" defaultChecked={option.defaultChecked} className="mt-0.5" />
+                  <span>{option.label}</span>
                 </label>
               )}
               <label className="block text-sm">

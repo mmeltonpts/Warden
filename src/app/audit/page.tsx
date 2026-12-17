@@ -2,6 +2,7 @@ import { redirect } from 'next/navigation';
 import { fmtTs } from '@/lib/time';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,6 +22,14 @@ const CONSEQUENTIAL = [
   'scope',
   'account_check',
   'account_check_bulk',
+  // A dependency check reads 180 days of one person's sign-ins, admin actions and app use, and its
+  // manual items are what a CLEAR ("safe to suspend") rests on.
+  'admin_dependency_check',
+  'admin_dependency_manual',
+  // Measure exposure (0.1.31) counts how much of one named person's received mail mentions a term.
+  'forward_exposure',
+  'forward_exposure_queued',
+  'forward_exposure_refused',
   'settings_update',
   'job_cancelled',
   // A verdict copied to (or held back from) the twin row, and a job's alarm held off a confirmed
@@ -65,7 +74,15 @@ const CONSEQUENTIAL = [
   'remove_filter',
   'remove_forwardingaddress',
   'remove_delegate',
-  'remove_forward_off'
+  'remove_forward_off',
+  // Remove on the Forwarding page: the ATTEMPTED row (updated with GAM's outcome), its read-back
+  // row (verified true only when the item was confirmed gone), and an item that came back after it.
+  'forward_remove',
+  'forward_remove_readback',
+  'forward_reappeared_after_removal',
+  // A forward filed inside the district that the forwarding watch now sorts outside (0.1.31: a staff
+  // forward into the student domain, an address the old parser could not read) — moved to NEW.
+  'forward_now_external'
 ];
 
 /**
@@ -108,7 +125,7 @@ export default async function AuditPage({
   return (
     <div className="space-y-4">
       <header>
-        <h1 className="text-lg font-semibold">Audit</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Audit <HelpTip id="page.audit" /></h1>
         <p className="text-sm text-text-muted">
           Append-only. Mail a sweep touches is recoverable from Trash; the record of who
           swept is not reconstructable after the fact.

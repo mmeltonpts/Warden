@@ -10,7 +10,8 @@ import { PrismaClient } from '@prisma/client';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
 import { falconClient } from '../src/lib/crowdstrike';
 import { toEdrRow, severityRank, isRmmAbuse, userAtAlert, usualUser, type FalconAlertRaw, type EdrRow } from '../src/lib/falcon-alerts';
-import { sendMail, render } from '../src/lib/mailer';
+import { sendMail, render, getBrand, type Message } from '../src/lib/mailer';
+import { sendWithPending } from '../src/lib/notice';
 import { errText } from '../src/lib/errors';
 import { refreshToolSnapshot } from '../src/lib/remote-tools-sync';
 
@@ -134,38 +135,30 @@ export async function run() {
 
   // Page on what needs a human, and say plainly whether Falcon BLOCKED it or only DETECTED
   // it. "Detected" means it ran — rogue ScreenConnect ran detected-only for three days.
-  const urgent = days ? [] : fresh.filter((r) => r.severity >= 70 || r.product === 'overwatch' || r.iocHit);
-  if (urgent.length && cfg.notify !== false) {
-    const { text, html } = render({
-      title: `${urgent.length} endpoint detection${urgent.length === 1 ? '' : 's'} need a look`,
-      lede: 'From CrowdStrike Falcon. "Detected only" means the activity was allowed to run.',
-      blocks: [
-        {
-          items: urgent.slice(0, 20).map((r) => ({
-            title: `${r.hostname ?? '?'} — ${r.displayName ?? r.name ?? 'alert'}`,
-            meta:
-              `${r.severityName} · ${r.blocked ? 'BLOCKED' : 'DETECTED ONLY — it ran'}` +
-              `${r.mailbox ? ` · ${r.mailbox}` : ''}${r.product === 'overwatch' ? ' · OverWatch' : ''}`,
-            detail:
-              [r.iocHit ? `Matches indicator: ${r.iocHit}` : null, (JSON.parse(r.hosts) as string[]).slice(0, 4).join(', ') || null]
-                .filter(Boolean)
-                .join(' · ') || undefined,
-            severity: (r.severity >= 90 ? 'critical' : 'high') as 'critical' | 'high'
-          }))
-        }
-      ],
-      cta: { label: 'Open endpoint detections', href: `${s.consoleUrl}/edr` },
-      baseUrl: s.consoleUrl
-    });
-    const res = await sendMail(
-      s.mail,
-      await notifyRecipients(prisma),
-      `Warden: ${urgent.length} endpoint detection${urgent.length === 1 ? '' : 's'}`,
-      text,
-      { html, throttleKey: `edr-${startedAt.toISOString().slice(0, 15)}` }
-    ).catch((e) => ({ status: 'error' as const, error: errText(e) }));
-    if (res.status === 'error') console.error(`notification FAILED: ${'error' in res ? res.error : ''}`);
-  }
+  const urgent = days ? [] : fresh.filter((r) => isUrgent(r));
+  // The team email (src/lib/notice.ts): one that did not go is kept in the falcon_notice_pending row and
+  // sent again every run (a carried detection only while Falcon has not closed it), and FAILS the run
+  // meanwhile. It used to log the failure and carry on, and the detection was never emailed. A --days
+  // backfill sends nothing and leaves the carried list alone.
+  const mail = days
+    ? { note: '', error: null as string | null }
+    : await sendWithPending(prisma, {
+        key: NOTICE_PENDING_KEY,
+        who: 'falcon',
+        enabled: cfg.notify !== false,
+        fresh: urgent.map((r) => ({ ...r, id: r.compositeId })),
+        loadCarried: async (cids) =>
+          (await prisma.wardenEdrAlert.findMany({ where: { compositeId: { in: cids }, status: { not: 'closed' } } })).map((r) => ({
+            ...r, id: r.compositeId, hosts: r.hosts ?? '[]'
+          })),
+        build: (all) => edrEmail(all, s.consoleUrl),
+        send: async (m) => sendMail(s.mail, await notifyRecipients(prisma), m.subject, m.text, {
+          html: m.html,
+          throttleKey: `edr-${startedAt.toISOString()}`
+        }),
+        what: (n) => `the email about ${n} endpoint detection(s)`,
+        meanwhile: 'they are on the Endpoints page meanwhile'
+      });
 
   console.log(
     `since ${since.toISOString().slice(0, 16)}Z: ${ids.length} updated in Falcon, ${stored} stored, ` +
@@ -174,7 +167,58 @@ export async function run() {
   // Remote-access tool inventory: hourly, in the background, so the Endpoints tab is instant.
   const toolsResult = await refreshToolSnapshot(prisma, cfg);
   console.log(toolsResult);
-  return `${fresh.length} new, ${urgent.length} urgent; ${toolsResult}`;
+  const summary = `${fresh.length} new, ${urgent.length} urgent${mail.note}; ${toolsResult}`;
+  // Everything is stored first; an email that did not go then FAILS the run (the banner).
+  if (mail.error) throw new Error(`${mail.error} [run: ${summary}]`);
+  return summary;
+}
+
+/** WardenSetting key holding the composite ids of urgent detections whose email has not gone yet. */
+export const NOTICE_PENDING_KEY = 'falcon_notice_pending';
+
+/** Worth paging a human: high severity, an OverWatch lead, or a match on a known indicator. */
+function isUrgent(r: { severity: number; product: string | null; iocHit: string | null }): boolean {
+  return r.severity >= 70 || r.product === 'overwatch' || !!r.iocHit;
+}
+
+interface EdrMailRow {
+  hostname: string | null; displayName: string | null; name: string | null; severityName: string; severity: number;
+  blocked: boolean; mailbox: string | null; product: string | null; iocHit: string | null; hosts: string;
+}
+
+/** Say plainly whether Falcon BLOCKED it or only DETECTED it. "Detected" means it ran. */
+function edrEmail(rows: EdrMailRow[], baseUrl: string): Message {
+  const hostsOf = (json: string) => {
+    try {
+      const v = JSON.parse(json) as unknown;
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  };
+  const { text, html } = render({
+    title: `${rows.length} endpoint detection${rows.length === 1 ? '' : 's'} need a look`,
+    lede: 'From CrowdStrike Falcon. "Detected only" means the activity was allowed to run.',
+    blocks: [
+      {
+        items: rows.slice(0, 20).map((r) => ({
+          title: `${r.hostname ?? '?'} — ${r.displayName ?? r.name ?? 'alert'}`,
+          meta:
+            `${r.severityName} · ${r.blocked ? 'BLOCKED' : 'DETECTED ONLY — it ran'}` +
+            `${r.mailbox ? ` · ${r.mailbox}` : ''}${r.product === 'overwatch' ? ' · OverWatch' : ''}`,
+          detail:
+            [r.iocHit ? `Matches indicator: ${r.iocHit}` : null, hostsOf(r.hosts).slice(0, 4).join(', ') || null]
+              .filter(Boolean)
+              .join(' · ') || undefined,
+          severity: (r.severity >= 90 ? 'critical' : 'high') as 'critical' | 'high'
+        }))
+      },
+      ...(rows.length > 20 ? [{ lines: [`…and ${rows.length - 20} more on the Endpoints page.`] }] : [])
+    ],
+    cta: { label: 'Open endpoint detections', href: `${baseUrl}/edr` },
+    baseUrl
+  });
+  return { subject: `${getBrand().productName}: ${rows.length} endpoint detection${rows.length === 1 ? '' : 's'}`, text, html };
 }
 
 if (process.argv[1]?.includes('sync-falcon')) {

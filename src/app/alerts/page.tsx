@@ -7,9 +7,10 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { canTransition, isConfirmed, parseState, readNote, transitionDetail, triageErrorText } from '@/lib/triage-guards';
-import { freshnessFor } from '@/lib/freshness';
+import { freshnessForJob } from '@/lib/freshness';
 import { IngestStatus, EmptyQueue } from '@/components/IngestStatus';
 import { Siren } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -48,7 +49,7 @@ export default async function AlertsPage({
   const errorMsg = triageErrorText(error);
 
   const cfg = await getSettings(prisma);
-  const fresh = await freshnessFor(prisma, 'alerts', cfg.schedule.alertsMinutes);
+  const fresh = await freshnessForJob(prisma, cfg, 'alerts');
 
   /**
    * Suspicious-login alerts for students are the bulk of this queue and almost all of it
@@ -217,7 +218,7 @@ export default async function AlertsPage({
   return (
     <div className="space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Alert Center</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Alert Center <HelpTip id="page.alerts" /></h1>
         <p className="text-sm text-text-muted">
           Google&rsquo;s own alerts, pulled through the API. Gmail&rsquo;s built-in &ldquo;Report
           phishing&rdquo; forwards nothing to anybody &mdash; it raises an alert here and that is
@@ -244,6 +245,7 @@ export default async function AlertsPage({
               {s === 'ALL' ? 'All' : s.replace(/_/g, ' ')}
             </a>
           ))}
+          <HelpTip id="states.alerts" />
         </div>
       </div>
 
@@ -387,6 +389,7 @@ export default async function AlertsPage({
                         <span className={`pill ${SEVERITY_PILL[a.severity ?? ''] ?? 'pill-muted'}`}>
                           {a.severity ?? '—'}
                         </span>
+                        <HelpTip id="alert.severity" />
                         <Link href={`/alerts/${a.alertId}`} className="font-medium underline-offset-2 hover:underline">{a.type}</Link>
                         <span className="text-xs text-text-muted">
                           {fmtTs(a.createTime)}
@@ -405,9 +408,12 @@ export default async function AlertsPage({
                       {a.ipOrg && (
                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
                           {a.ipCountry && !home.includes(a.ipCountry.toUpperCase()) && (
-                            <span className="pill pill-critical font-semibold">
-                              OUTSIDE {home.join('/')} &middot; {a.ipCountry}
-                            </span>
+                            <>
+                              <span className="pill pill-critical font-semibold">
+                                OUTSIDE {home.join('/')} &middot; {a.ipCountry}
+                              </span>
+                              <HelpTip id="alert.outside" />
+                            </>
                           )}
                           <span
                             className={`pill ${
@@ -424,6 +430,15 @@ export default async function AlertsPage({
                                 ? 'residential'
                                 : 'unclassified'}
                           </span>
+                          <HelpTip
+                            id={
+                              a.ipClass === 'anonymizer'
+                                ? 'alert.ipclass.anonymizer'
+                                : a.ipClass === 'residential'
+                                  ? 'alert.ipclass.residential'
+                                  : 'alert.ipclass.unclassified'
+                            }
+                          />
                           <span className="text-text-muted">{a.ipOrg}</span>
                           {a.ipNet && <span className="mono text-text-muted">{a.ipNet}</span>}
                         </div>

@@ -3,16 +3,24 @@ import {
   gamArgsForAction, isResponseAction, passwordFromOutput, RESPONSE_ACTIONS, gamArgsForRemove, isRemoveKind,
   responseRoleAllowed, mailboxDomainKey, checkTarget, MAX_MAILBOX_LENGTH, accountCheckMailbox,
   bindResponseTarget, removalTargetFound, parseAdminStatus, parsePrimaryEmail, adminCheckRefusal, DELEGATED_ADMIN_CONTAINMENT,
+  autoContainRefusal,
   type AccountCheckJobLike
 } from './response-actions';
-import { execFile } from 'node:child_process';
-import { workspaceAdminRefusal, runUserAction } from './user-actions';
+import { spawn } from 'node:child_process';
+import { workspaceAdminRefusal, runUserAction, runRemoveAction } from './user-actions';
+import { ledger } from './gam-ledger';
+import { fakeGamChild, execFileStyle } from './gam-fake.fixtures';
 
-// GAM is never spawned by these tests: execFile is a mock (vi.mock is hoisted above the
-// imports) that replays canned GAM output.
+// GAM is never spawned by these tests: spawn is a mock (vi.mock is hoisted above the
+// imports) that replays canned GAM output — 0.1.37: every GAM run goes through runGam — and
+// the run ledger is stubbed.
 vi.mock('node:child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:child_process')>()),
-  execFile: vi.fn()
+  spawn: vi.fn()
+}));
+vi.mock('./gam-ledger', async (o) => ({
+  ...(await o<typeof import('./gam-ledger')>()),
+  ledger: { start: vi.fn(async () => 'run-1'), finish: vi.fn(async () => true) }
 }));
 
 describe('gamArgsForRemove (kill persistence)', () => {
@@ -365,22 +373,25 @@ describe('adminCheckRefusal: a delegated admin may be contained, by a Warden ADM
 });
 
 describe('workspaceAdminRefusal (GAM runner, mocked — nothing is spawned)', () => {
-  type Cb = (err: unknown, stdout: string, stderr: string) => void;
-  const mockExec = vi.mocked(execFile) as unknown as { mockImplementation: (f: (...a: unknown[]) => unknown) => void; mock: { calls: unknown[][] }; mockReset: () => void };
+  const mockExec = vi.mocked(spawn);
   const replay = (err: unknown, stdout: string, stderr = '') =>
-    mockExec.mockImplementation((...a: unknown[]) => { (a[3] as Cb)(err, stdout, stderr); return {}; });
+    mockExec.mockImplementation((() => fakeGamChild(execFileStyle(err, stdout, stderr))) as never);
   const GAM = '/opt/gam7/gam';
 
   // Block body: a function returned from beforeEach is run by vitest as a teardown hook.
-  beforeEach(() => { mockExec.mockReset(); });
+  beforeEach(() => {
+    mockExec.mockReset();
+    vi.mocked(ledger.start).mockClear();
+  });
 
   it('runs `info user <mailbox> quick` with a timeout and passes a non-admin', async () => {
     replay(null, infoOut('False', 'False'));
     expect(await workspaceAdminRefusal(GAM, ' Someone@Example.org ', 'signout', 'RESPONDER')).toBeNull();
-    const [file, args, opts] = mockExec.mock.calls[0];
+    const [file, args] = mockExec.mock.calls[0];
     expect(file).toBe(GAM);
     expect(args).toEqual(['info', 'user', 'someone@example.org', 'quick']);
-    expect((opts as { timeout?: number }).timeout).toBeGreaterThan(0);
+    // The kill timer is runGam's, recorded on the run's ledger row.
+    expect(vi.mocked(ledger.start).mock.calls[0][0].timeoutMs).toBeGreaterThan(0);
   });
   it('refuses a super admin, even to a Warden ADMIN', async () => {
     replay(null, infoOut('True', 'False'));
@@ -397,8 +408,21 @@ describe('workspaceAdminRefusal (GAM runner, mocked — nothing is spawned)', ()
     expect(await workspaceAdminRefusal(GAM, 'someone@example.org', 'signout', 'ADMIN')).toMatch(/exit 56/);
   });
   it('refuses when GAM is killed at the timeout', async () => {
+    // A GAM that never answers: runGam's kill timer (30 s for the admin check) fires under fake timers.
+    mockExec.mockImplementation((() => fakeGamChild({ hang: true })) as never);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const p = workspaceAdminRefusal(GAM, 'someone@example.org', 'signout', 'ADMIN');
+      for (const t0 = performance.now(); mockExec.mock.calls.length === 0 && performance.now() - t0 < 3000;) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(await p).toMatch(/timed out/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('refuses when GAM is killed by a signal (no exit code)', async () => {
     replay(Object.assign(new Error('killed'), { killed: true, signal: 'SIGTERM', code: null }), '');
-    expect(await workspaceAdminRefusal(GAM, 'someone@example.org', 'signout', 'ADMIN')).toMatch(/timed out/);
+    expect(await workspaceAdminRefusal(GAM, 'someone@example.org', 'signout', 'ADMIN')).toMatch(/could not confirm.*exit -1/);
   });
   it('refuses when GAM cannot be executed', async () => {
     replay(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }), '');
@@ -418,5 +442,47 @@ describe('workspaceAdminRefusal (GAM runner, mocked — nothing is spawned)', ()
     expect((await runUserAction('/tmp/gam', 'someone@example.org', 'signout')).ok).toBe(false);
     expect((await runUserAction('gam', 'someone@example.org', 'reset')).ok).toBe(false);
     expect(mockExec.mock.calls.length).toBe(0);
+  });
+  it('0.1.37: no run-ledger row, no run — the admin check refuses and an action is not done (S9)', async () => {
+    replay(null, infoOut('False', 'False'));
+    vi.mocked(ledger.start).mockRejectedValue(new Error('relation "WardenGamRun" does not exist'));
+    try {
+      expect(await workspaceAdminRefusal(GAM, 'someone@example.org', 'signout', 'ADMIN')).toMatch(/could not confirm.*exit 126/);
+      expect(await runUserAction(GAM, 'someone@example.org', 'signout')).toMatchObject({ ok: false, detail: expect.stringMatching(/run ledger/) });
+      // "does not exist" in Warden's own error text is never GAM saying the item is already gone.
+      expect(await runRemoveAction(GAM, 'someone@example.org', 'forward_off', '')).toMatchObject({ ok: false });
+      expect(await runRemoveAction(GAM, 'someone@example.org', 'filter', 'abc123')).toMatchObject({ ok: false });
+      expect(mockExec.mock.calls.length).toBe(0);
+    } finally {
+      vi.mocked(ledger.start).mockReset();
+      vi.mocked(ledger.start).mockImplementation(async () => 'run-1');
+    }
+  });
+  it('a missing GAM binary is 127 and a refusal; GAM\'s own "does not exist" on a removal is still "already gone"', async () => {
+    replay(Object.assign(new Error('spawn /opt/gam7/gam ENOENT'), { code: 'ENOENT' }), '');
+    expect(await runUserAction(GAM, 'someone@example.org', 'signout')).toMatchObject({ ok: false, detail: expect.stringMatching(/cannot execute/) });
+    expect(await runRemoveAction(GAM, 'someone@example.org', 'forward_off', '')).toMatchObject({ ok: false });
+    replay(Object.assign(new Error('Command failed'), { code: 56 }), '', 'User: someone@example.org, Filter: abc123, Does not exist');
+    expect(await runRemoveAction(GAM, 'someone@example.org', 'filter', 'abc123')).toMatchObject({ ok: true, detail: 'already gone (nothing to remove)' });
+  });
+});
+
+describe('autoContainRefusal (data-export watch: never an admin of any kind, fail closed)', () => {
+  const m = 'someone@example.org';
+  it('passes an account positively confirmed as no kind of admin', () => {
+    expect(autoContainRefusal(m, { code: 0, stdout: infoOut('False', 'False') })).toBeNull();
+  });
+  it('refuses a super admin and a delegated admin — stricter than a Warden ADMIN by hand', () => {
+    expect(autoContainRefusal(m, { code: 0, stdout: infoOut('True', 'False') })).toMatch(/super admin/);
+    expect(autoContainRefusal(m, { code: 0, stdout: infoOut('False', 'True') })).toMatch(/admin role.*never acts on an admin/);
+    // The manual path lets a Warden ADMIN contain the same delegated admin.
+    expect(adminCheckRefusal(m, { code: 0, stdout: infoOut('False', 'True') }, 'suspend', 'ADMIN')).toBeNull();
+  });
+  it('refuses a failed, timed-out or unreadable check, and an alias', () => {
+    expect(autoContainRefusal(m, { code: 56, stdout: '', out: 'User: someone@example.org, Does not exist' })).toMatch(/could not confirm/);
+    expect(autoContainRefusal(m, { code: -1, timedOut: true, stdout: infoOut('False', 'False') })).toMatch(/timed out/);
+    expect(autoContainRefusal(m, { code: 0, stdout: 'User: someone@example.org\n' })).toMatch(/did not report/);
+    const alias = infoOut('False', 'False').replace('User: someone@example.org', 'User: real.person@example.org');
+    expect(autoContainRefusal(m, { code: 0, stdout: alias })).toMatch(/alias of/);
   });
 });

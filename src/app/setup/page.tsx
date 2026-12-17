@@ -2,21 +2,29 @@ import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { currentUser, createSession, hashPassword } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { getSettings, getSettingsForDisplay, saveSettings, destructiveAllowed } from '@/lib/settings';
+import { getSettings, getSettingsForDisplay, saveSettings, destructiveGateStatus } from '@/lib/settings';
 import {
   SECTIONS, BLURB, OPTIONAL_SECTIONS, patchFromForm, applyImageFields, missingRequired, programSettingsProblem,
-  domainSettingsProblem
+  domainSettingsProblem, exportWatchSettingsProblem, adminAuditSettingsProblem, alertsSettingsProblem,
+  flagScanSettingsProblem, adminLogSettingsProblem, healthSettingsProblem, openWorkSettingsProblem,
+  oauthWatchSettingsProblem, forwardWatchSettingsProblem, homeRegionsSettingsProblem, bulkCloseSettingsProblem,
+  keyWatchSettingsProblem, gamLedgerSettingsProblem, GAM_LEDGER_REFUSAL_TEXT
 } from '@/lib/settings-form';
+import { trustedGateEnv } from '@/lib/app-env';
 import { SettingsFields } from '@/components/SettingsFields';
 import { PendingButton } from '@/components/PendingButton';
 import {
   isSetupComplete, hasAnyUser, consumeSetupToken, setupProgress, markStep, completeSetup
 } from '@/lib/setup';
 import { gamChecks, mailCheck, falconChecks, kb4Checks, claudeChecks, type Check } from '@/lib/setup-checks';
+import { withGamContext } from '@/lib/gam-context';
 import { CheckCircle2, Circle, MinusCircle } from 'lucide-react';
 import { HOST_CMD, IN_DOCKER } from '@/lib/runtime';
 import { TestSoundButton } from '@/components/AlertSound';
 import { staffDomainChangeReason } from '@/lib/sweep-gate';
+import { ignoreClientIdsProblem, knownNativeClientIds, oauthClientSettingsProblem } from '@/lib/oauth-clients';
+import { KEY_WATCH_REFUSAL_TEXT } from '@/lib/key-watch';
+import { storedOwnKeyIds } from '@/lib/key-watch-state';
 
 export const dynamic = 'force-dynamic';
 
@@ -158,7 +166,7 @@ const GUIDE: Record<string, React.ReactNode> = {
         Optional. After a sign-in Warden rates risky (a VPN, or a foreign address Google
         flagged), it emails the person to ask whether it was them. A reply of NO — or the email
         being deleted or filtered within minutes, which is how an attacker hides warnings —
-        raises an alarm. A reply of YES lowers the score. Warden never suspends anyone.
+        raises an alarm. A reply of YES lowers the score. The verification never suspends anyone.
       </p>
       <p>
         Create a mailbox for replies (a user or shared mailbox GAM can read, e.g.
@@ -220,11 +228,49 @@ async function saveSection(formData: FormData, then: 'next' | 'test') {
   if (programSettingsProblem(patch)) {
     redirect(href(section, programSettingsProblem({ gamPath: patch.gamPath }) ? '&error=program' : '&error=aiprogram'));
   }
-  const stored = (await getSettings(prisma)).domains;
+  const storedAll = await getSettings(prisma);
+  const stored = storedAll.domains;
   if (domainSettingsProblem(patch, stored)) redirect(href(section, '&error=domain'));
   // Internal-sender protection keys on the staff domain, so once set it moves only when the host
   // allows (staffDomainChangeReason). saveSettings refuses it too; this says why first.
-  if (staffDomainChangeReason(patch, stored.staff)) redirect(href(section, '&error=domainlock'));
+  if (staffDomainChangeReason(patch, stored.staff, trustedGateEnv())) redirect(href(section, '&error=domainlock'));
+  if (exportWatchSettingsProblem(patch)) redirect(href(section, '&error=exportwatch'));
+  if (adminAuditSettingsProblem(patch)) redirect(href(section, '&error=adminaudit'));
+  // 0.1.34: never a public or native app on the token-log ignore list (the flag scan's history read skips them).
+  const aa = patch.adminAudit as Record<string, unknown> | undefined;
+  if (aa && typeof aa === 'object' && 'ignoreClientIds' in aa) {
+    if (ignoreClientIdsProblem(patch, { ignoreClientIds: storedAll.adminAudit?.ignoreClientIds, oauthWatch: storedAll.oauthWatch }, await knownNativeClientIds(prisma))) {
+      redirect(href(section, '&error=ignoreclients'));
+    }
+  }
+  if (adminLogSettingsProblem(patch)) redirect(href(section, '&error=adminlog'));
+  if (alertsSettingsProblem(patch)) redirect(href(section, '&error=alerts'));
+  if (flagScanSettingsProblem(patch)) redirect(href(section, '&error=flagscan'));
+  if (healthSettingsProblem(patch)) redirect(href(section, '&error=health'));
+  if (openWorkSettingsProblem(patch)) redirect(href(section, '&error=openwork'));
+  if (oauthWatchSettingsProblem(patch)) redirect(href(section, '&error=oauthwatch'));
+  // 0.1.34: Service client IDs ⊆ Allowed OAuth client IDs, and never a public or native app.
+  const ow = patch.oauthWatch as Record<string, unknown> | undefined;
+  if (ow && typeof ow === 'object' && ('serviceClientIds' in ow || 'allowClientIds' in ow)) {
+    if (oauthClientSettingsProblem(patch, storedAll.oauthWatch, await knownNativeClientIds(prisma))) redirect(href(section, '&error=oauthclients'));
+  }
+  // 0.1.36: the Key watch section (src/lib/key-watch.ts keyWatchSettingsProblem); the error is its fixed code.
+  const kwSched = patch.schedule as Record<string, unknown> | undefined;
+  if (patch.keyWatch !== undefined || (kwSched && typeof kwSched === 'object' && 'keyWatchMinutes' in kwSched)) {
+    const kw = patch.keyWatch as Record<string, unknown> | undefined;
+    const needsNative = !!kw && typeof kw === 'object' && 'districtClientIds' in kw;
+    const bad = keyWatchSettingsProblem(patch, storedAll, {
+      native: needsNative ? await knownNativeClientIds(prisma) : new Set<string>(),
+      ownKeyIds: await storedOwnKeyIds(prisma)
+    });
+    if (bad) redirect(href(section, `&error=${bad.code}`));
+  }
+  // 0.1.37: the GAM run ledger — a known mode, and a retention period of 14–400 days; the error is its fixed code.
+  const ledgerBad = gamLedgerSettingsProblem(patch);
+  if (ledgerBad) redirect(href(section, `&error=${ledgerBad.code}`));
+  if (forwardWatchSettingsProblem(patch)) redirect(href(section, '&error=forwardwatch'));
+  if (homeRegionsSettingsProblem(patch, storedAll)) redirect(href(section, '&error=homeregions'));
+  if (bulkCloseSettingsProblem(patch)) redirect(href(section, '&error=bulkclose'));
   // Optional image fields (e.g. the logo). An invalid upload must not block setup, which is
   // about getting required settings in place — the logo can be set later from Settings.
   try { await applyImageFields(section, formData, patch); } catch { /* ignore during setup */ }
@@ -374,7 +420,8 @@ export default async function SetupPage({
     const staff = String((display.domains as { staff?: string })?.staff ?? '');
     const testBox = user.email.endsWith(`@${staff}`) ? user.email : '';
     checks =
-      step === 'Google Workspace' ? await gamChecks(prisma, testBox)
+      step === 'Google Workspace'
+        ? await withGamContext({ role: 'web', caller: 'setup wizard: GAM checks', operator: user.email }, () => gamChecks(prisma, testBox))
       : step === 'Notifications' ? await mailCheck(prisma, user.email)
       : step === 'CrowdStrike' ? await falconChecks(prisma)
       : step === 'KnowBe4' ? await kb4Checks(prisma)
@@ -458,6 +505,122 @@ export default async function SetupPage({
                 Not saved. The staff domain is already set and is locked: &ldquo;Never sweep internal
                 senders&rdquo; keys on it. To change it, set WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1 on the
                 host, restart, change it, then remove that setting. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'exportwatch' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. A Data-export watch value is out of range: the contacts threshold must be a
+                whole number from 1 to 1,000,000, the window 1 to 1440 minutes, the age limit 1 to 10080
+                minutes and the lookback 1 to 720 hours; product lists are names separated by commas and
+                the exempt list is full email addresses, one per line. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'adminaudit' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. An Admin-rights audit value is out of range: the super admin limit must be a
+                whole number from 1 to 100, the dormant period 7 to 3650 days, the token-check cap 1 to
+                200, the token-log and dependency-check windows 1 to 180 days and the schedule 0 to 10080
+                minutes; the dedicated admin and break-glass lists are full email addresses, one per line;
+                known integrations are one &ldquo;client id = name&rdquo; per line. Nothing on this step
+                was changed.
+              </div>
+            )}
+            {error === 'adminlog' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. An Admin activity watch value is out of range: the overlap must be a whole
+                number from 5 to 1440 minutes, the catch-up limit 1 to 720 hours, the burst threshold 0
+                (off) to 100000 accounts and the schedule 0 to 1440 minutes. Nothing on this step was
+                changed.
+              </div>
+            )}
+            {error === 'alerts' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. &ldquo;Always email these alert types&rdquo; takes one Alert Center type name
+                per line &mdash; letters, digits, spaces and ( ) - / . , &apos; &amp; : + _ only, at most
+                120 characters each and at most 100 types. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'flagscan' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. &ldquo;Auto-close only flags scoring below&rdquo; must be a whole number from 0
+                to 100 (0 means nothing is ever auto-closed). Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'health' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. A Health value is out of range: the stale limit must be a whole number from 5
+                to 1440 minutes, the failure count 1 to 100 and the clear-again time 0 to 1440 minutes; the
+                outside heartbeat URL and the webhook URL must each be blank or a full https:// address
+                with a host name, no spaces, no user name or password and no # part. Nothing on this step
+                was changed.
+              </div>
+            )}
+            {error === 'openwork' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. An Open work value is out of range: every time limit must be a whole number of
+                hours from 1 to 2160 (90 days), the digest hour a whole number from 0 to 23, and the digest
+                check 0 to 1440 minutes. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'oauthwatch' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. &ldquo;Flag these classes&rdquo; and &ldquo;Email these classes&rdquo; take one class
+                per line, from mailRead, mailWrite, admin, driveFull and contacts. &ldquo;Flag these classes&rdquo; must
+                keep mailRead, mailWrite and admin (it can only add driveFull or contacts); neither may be empty, and
+                every class you email must also be one you flag. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'ignoreclients' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. &ldquo;App client ids to ignore in the token log&rdquo; is for Warden&rsquo;s own GAM project. An
+                app added there can never be a public app anyone connects their own account to (Apple Mail, Microsoft/Outlook,
+                Thunderbird, Aqua Mail, OpenAI, Claude), an app on the client-ID allow-list as public, or an app Google reports
+                as installed on a device &mdash; the flag auto-scan would stop showing when it was added to an account. If
+                Warden could not read which apps are on devices just now, try again in a minute. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'oauthclients' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. Every Service client ID must also be on Allowed OAuth client IDs, and can never be a public
+                app anyone connects their own account to (Apple Mail on iOS or macOS, Microsoft/Outlook, Thunderbird,
+                Aqua Mail, OpenAI, Claude) or an app Google reports as installed on a device. Leave such apps public.
+                Nothing on this step was changed.
+              </div>
+            )}
+            {typeof error === 'string' && Object.prototype.hasOwnProperty.call(KEY_WATCH_REFUSAL_TEXT, error) && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. {KEY_WATCH_REFUSAL_TEXT[error as keyof typeof KEY_WATCH_REFUSAL_TEXT]} Nothing on this step was changed.
+              </div>
+            )}
+            {typeof error === 'string' && Object.prototype.hasOwnProperty.call(GAM_LEDGER_REFUSAL_TEXT, error) && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. {GAM_LEDGER_REFUSAL_TEXT[error as keyof typeof GAM_LEDGER_REFUSAL_TEXT]} Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'forwardwatch' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. The personal-mail provider and partner agency lists take one plain domain name per
+                line (such as example.org), a personal-mail provider cannot also be a partner, and a partner
+                cannot be a registry suffix many organisations share (a state&rsquo;s k12 suffix). Sensitive
+                terms take letters, digits, spaces, hyphens and periods only, at most 40 characters each and 20
+                terms; the exposure window is a whole number of days from 1 to 365. Nothing on this step was
+                changed.
+              </div>
+            )}
+            {error === 'homeregions' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. Home regions takes at most 4 ISO 3166-2 codes separated by commas &mdash; a two-letter
+                country, a hyphen and one to three letters or digits, such as US-OH &mdash; each in a country listed
+                under Home countries (and Home countries cannot drop a country a home region is in). Leave it blank
+                for no home tag. Nothing on this step was changed.
+              </div>
+            )}
+            {error === 'bulkclose' && (
+              <div className="card text-sm" style={{ borderColor: 'rgb(var(--danger) / 0.5)' }}>
+                Not saved. A bulk close value is out of range: the most flags per batch must be a whole number from
+                1 to 100, the minimum age 7 to 90 days, the scan age 1 to 7 days and the wait after the client-ID
+                allow-list is loosened 24 to 720 hours; the protected mailboxes are full email addresses, one per
+                line, at most 500. Nothing on this step was changed.
               </div>
             )}
             {error === 'program' && (
@@ -547,7 +710,8 @@ export default async function SetupPage({
                 <li>Run a <a href="/scope" className="underline">Scope</a> job for a subject you know exists and read the preview. Scope never changes mail.</li>
                 <li>
                   Sweeps (trashing mail across mailboxes) are{' '}
-                  <strong className="text-text-primary">{destructiveAllowed() ? 'ENABLED' : 'refused'}</strong> on this host.
+                  <strong className="text-text-primary">{destructiveGateStatus().allowed ? 'ENABLED' : 'refused'}</strong> on this host.
+                  {destructiveGateStatus().closedBy === 'app-env' && <> {destructiveGateStatus().reason}</>}
                   That switch is deliberately not in this console — a setting here could be flipped
                   by anyone who stole a session. It lives in {HOST_CMD.gateWhere}. To enable sweeps:
                   {pre(HOST_CMD.enableSweeps)}

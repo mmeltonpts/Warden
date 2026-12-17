@@ -10,14 +10,16 @@
  * An auto-suspend would have locked out staff mid-day on the strength of an AT&T IPv6
  * block that geolocates to Texas. This raises flags; people decide.
  */
-import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createWriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { assertGamPath } from './gam';
+import { runGam } from './gam-exec';
+import { stderrTail } from './gam-read';
+import { errText } from './errors';
+import { scopeClasses } from './scope-classes';
 import {
   buildBaseline,
   assessRisk,
@@ -40,6 +42,21 @@ import {
  */
 export const BASELINE_WINDOW_DAYS = 45;
 export const SCAN_LOOKBACK_HOURS = 8;
+/**
+ * The login-report read's kill timer when the caller passes none: Settings' default job timeout
+ * (scanTimeoutSeconds, 1800 s). The scheduled scan passes loginReportTimeoutMs(scanTimeoutSeconds)
+ * (ScanDeps.gamTimeoutMs); the one-time backfill passes the launcher's ceiling (2 hours).
+ */
+export const LOGIN_REPORT_TIMEOUT_DEFAULT_MS = 1800 * 1000;
+
+/**
+ * The sign-in scan's login-report kill timer from Settings → Job timeout (scanTimeoutSeconds): that many seconds;
+ * under 60 or not a number = the 1800 s default (as the quarantine pull reads it). The launcher caps any run at 2 hours.
+ */
+export function loginReportTimeoutMs(scanTimeoutSeconds: unknown): number {
+  const n = Number(scanTimeoutSeconds);
+  return Number.isFinite(n) && n >= 60 ? Math.floor(n) * 1000 : LOGIN_REPORT_TIMEOUT_DEFAULT_MS;
+}
 
 export interface ScanDeps {
   gamPath: string;
@@ -92,6 +109,11 @@ export interface ScanDeps {
   baselineWindowDays?: number;
   /** Settings → Sign-in risk. Sign-ins located outside these are flagged on their own. */
   homeCountries?: string[];
+  /**
+   * Settings → Google Workspace → Job timeout (scanTimeoutSeconds × 1000): the kill timer of the login-report read.
+   * Undefined falls back to LOGIN_REPORT_TIMEOUT_DEFAULT_MS.
+   */
+  gamTimeoutMs?: number;
 }
 
 /** Stream GAM's login report CSV rather than buffering it — 7 days is ~135k rows. */
@@ -109,7 +131,8 @@ export interface ScanDeps {
 export async function fetchLoginEvents(
   gamPath: string,
   since: Date,
-  domains: string | string[]
+  domains: string | string[],
+  timeoutMs: number = LOGIN_REPORT_TIMEOUT_DEFAULT_MS
 ): Promise<RawLoginEvent[]> {
   // gamPath is an ADMIN-editable setting: refuse anything but the installed GAM before spawning
   // it (and before making a temp dir there is nothing to put in). A throw fails the scan loudly.
@@ -118,51 +141,59 @@ export async function fetchLoginEvents(
     .filter(Boolean)
     .map((d) => `@${d.toLowerCase()}`);
   const dir = await mkdtemp(path.join(tmpdir(), 'warden-login-'));
-  const csvPath = path.join(dir, 'login.csv');
+  // The CSV is every sign-in in the window: it is removed whether the read worked or not.
+  try {
+    const csvPath = path.join(dir, 'login.csv');
 
-  await new Promise<void>((resolve, reject) => {
-    const out = createWriteStream(csvPath);
-    const child = spawn(gamPath, ['report', 'login', 'start', since.toISOString()], {
-      stdio: ['ignore', 'pipe', 'ignore']
+    // Through runGam (the one GAM launcher, 0.1.37): stdout straight to the file, stderr drained (it used to be
+    // ignored), the run ledgered before GAM starts, and a kill timer — this read used to have none.
+    const r = await runGam(gamPath, ['report', 'login', 'start', since.toISOString()], {
+      label: 'Sign-in scan login report',
+      timeoutMs,
+      stdout: { mode: 'file', path: csvPath },
+      stderr: 'tail'
     });
-    child.stdout.pipe(out);
-    child.on('error', reject);
-    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`gam exit ${code}`))));
-  });
+    const tail = stderrTail(r.stderrTail);
+    if (r.timedOut) throw new Error(`gam report login timed out after ${Math.round(timeoutMs / 1000)}s — a failed read, not an empty one`);
+    if (r.spawnError) throw new Error(`gam report login could not be started: ${r.spawnError}`);
+    if (r.code !== 0) throw new Error(`gam exit ${r.code}${tail ? `: ${tail}` : ''}`);
 
-  const events: RawLoginEvent[] = [];
-  let header: string[] | null = null;
-  const rl = createInterface({ input: createReadStream(csvPath), crlfDelay: Infinity });
+    const events: RawLoginEvent[] = [];
+    let header: string[] | null = null;
+    const rl = createInterface({ input: createReadStream(csvPath), crlfDelay: Infinity });
 
-  for await (const line of rl) {
-    const cols = parseCsvLine(line);
-    if (!header) {
-      header = cols;
-      continue;
+    for await (const line of rl) {
+      const cols = parseCsvLine(line);
+      if (!header) {
+        header = cols;
+        continue;
+      }
+      const row: Record<string, string> = {};
+      header.forEach((h, i) => (row[h] = cols[i] ?? ''));
+
+      const mailbox = (row['actor.email'] ?? '').toLowerCase();
+      if (!suffixes.some((sfx) => mailbox.endsWith(sfx))) continue;
+      const tsRaw = row['id.time'];
+      if (!tsRaw) continue;
+
+      events.push({
+        mailbox,
+        ts: new Date(tsRaw),
+        eventName: row['name'] ?? '',
+        ip: row['ipAddress'] || null,
+        asn: row['networkInfo.ipAsn.0'] || row['networkInfo.ipAsn'] || null,
+        geo: row['networkInfo.subdivisionCode'] || null,
+        challenge: row['login_challenge_method'] || null,
+        suspicious: String(row['is_suspicious']).toLowerCase() === 'true',
+        sensitive: row['sensitive_action_name'] || null
+      });
     }
-    const row: Record<string, string> = {};
-    header.forEach((h, i) => (row[h] = cols[i] ?? ''));
-
-    const mailbox = (row['actor.email'] ?? '').toLowerCase();
-    if (!suffixes.some((sfx) => mailbox.endsWith(sfx))) continue;
-    const tsRaw = row['id.time'];
-    if (!tsRaw) continue;
-
-    events.push({
-      mailbox,
-      ts: new Date(tsRaw),
-      eventName: row['name'] ?? '',
-      ip: row['ipAddress'] || null,
-      asn: row['networkInfo.ipAsn.0'] || row['networkInfo.ipAsn'] || null,
-      geo: row['networkInfo.subdivisionCode'] || null,
-      challenge: row['login_challenge_method'] || null,
-      suspicious: String(row['is_suspicious']).toLowerCase() === 'true',
-      sensitive: row['sensitive_action_name'] || null
+    return events;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch((e: unknown) => {
+      console.error(`[warden] could not remove the sign-in scan's temporary directory ${dir}: ${errText(e)}`);
     });
   }
-
-  await rm(dir, { recursive: true, force: true });
-  return events;
 }
 
 /** Minimal RFC4180 splitter — GAM quotes fields containing commas. */
@@ -195,10 +226,11 @@ export function parseCsvLine(line: string): string[] {
  * Columns are found BY NAME, never by position — the token report's layout has drifted
  * before. An empty or header-only CSV (a GAM that found nothing, or was killed) returns
  * null, which the caller renders as "could not resolve", never as a benign answer — the
- * empty-vs-failed trap that keeps biting this codebase. `mailScope` is injected so this file
- * does not depend on gam.ts; the caller passes the one true MAIL_SCOPE regex.
+ * empty-vs-failed trap that keeps biting this codebase. The grant carries EVERY scope, and what
+ * they mean is src/lib/scope-classes.ts (0.1.31): `mailAccess` is true for reading mail too
+ * (gmail.readonly, gmail.metadata), which the old MAIL_SCOPE regex missed (review G5).
  */
-export function nearestGrant(csv: string, around: Date, mailScope: RegExp): AppGrant | null {
+export function nearestGrant(csv: string, around: Date): AppGrant | null {
   const lines = csv.split('\n').filter((l) => l.trim());
   if (lines.length < 2) return null;
   const header = parseCsvLine(lines[0]);
@@ -206,17 +238,18 @@ export function nearestGrant(csv: string, around: Date, mailScope: RegExp): AppG
   const iTime = header.indexOf('id.time');
   const iScope = header.indexOf('scope');
   if (iName < 0 || iScope < 0) return null;
-  let best: { name: string; mailAccess: boolean; dist: number } | null = null;
+  let best: { name: string; scopes: string[]; dist: number } | null = null;
   for (const line of lines.slice(1)) {
     const f = parseCsvLine(line);
     const name = f[iName] || '(unnamed app)';
     const scopes = (f[iScope] || '').split(/\s+/).filter(Boolean);
-    const mailAccess = scopes.some((s) => mailScope.test(s));
     const t = iTime >= 0 ? Date.parse(f[iTime]) : NaN;
     const dist = Number.isNaN(t) ? Infinity : Math.abs(t - around.getTime());
-    if (!best || dist < best.dist) best = { name, mailAccess, dist };
+    if (!best || dist < best.dist) best = { name, scopes, dist };
   }
-  return best ? { name: best.name, mailAccess: best.mailAccess } : null;
+  if (!best) return null;
+  const classes = scopeClasses(best.scopes);
+  return { name: best.name, scopes: best.scopes, mailAccess: classes.includes('mailRead') || classes.includes('mailWrite') };
 }
 
 export interface ScanResult {
@@ -281,7 +314,7 @@ export async function runLoginScan(
   const windowStart = new Date(now.getTime() - lookbackHours * 3600_000);
   const baselineSince = new Date(now.getTime() - baselineDays * 86400_000);
 
-  const events = await fetchLoginEvents(deps.gamPath, windowStart, domains);
+  const events = await fetchLoginEvents(deps.gamPath, windowStart, domains, deps.gamTimeoutMs ?? LOGIN_REPORT_TIMEOUT_DEFAULT_MS);
   const eventsNew = await deps.upsertEvents(events);
 
   // Group the window's events by mailbox; only touch mailboxes that were active.

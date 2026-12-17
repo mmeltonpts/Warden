@@ -8,6 +8,8 @@ import {
   LOGIN_MAX_FAILS, LOGIN_ADDRESS_MAX_FAILS, LOGIN_NETWORK_MAX_FAILS, LOGIN_LOCKOUT_MINUTES, LOGIN_SLOW_SECONDS, LOGIN_SLOW_MAX_SECONDS,
   LOGIN_EMAIL_MAX
 } from '@/lib/throttle';
+import { consoleCertificate } from '@/lib/tls-cert-host';
+import { CertInstallShort } from '@/components/CertTrust';
 
 // Always per request: whether any account exists must never be decided at build time.
 export const dynamic = 'force-dynamic';
@@ -21,6 +23,10 @@ export default async function LoginPage({
   if (!(await hasAnyUser(prisma))) redirect('/setup');
   if (await currentUser()) redirect('/risk');
   const { error } = await searchParams;
+  // The console's own certificate, for the "browser warning?" directions under the form (0.1.33).
+  // Public — every TLS handshake sends it. Never throws, never waits past a few seconds; when it
+  // cannot be read the directions are simply left out (no reason is shown before sign-in).
+  const cert = await consoleCertificate();
 
   async function login(formData: FormData) {
     'use server';
@@ -103,6 +109,17 @@ export default async function LoginPage({
         </label>
         <button className="btn btn-primary w-full justify-center">Sign in</button>
       </form>
+      {cert.ok && (
+        <details className="mt-4 text-xs text-text-muted">
+          <summary className="cursor-pointer text-center underline">
+            Browser warning about this site&apos;s certificate?{' '}
+            {cert.summary.selfSigned ? 'Download the certificate and install directions' : 'What to check'}
+          </summary>
+          <div className="card mt-2">
+            <CertInstallShort s={cert.summary} filename={cert.filename} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }

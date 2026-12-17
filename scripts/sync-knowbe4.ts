@@ -11,10 +11,17 @@
  * KSAT is the system of record. This table is a cache and is safe to drop and rebuild.
  *
  * Read-only against KnowBe4. Nothing here pushes events.
+ *
+ * A sync that did not complete REJECTS (review C7), after recording `lastError` on the account row
+ * for the KnowBe4 page. It used to record the error, set the exit code and return '', which the
+ * scheduler's summarise() reported as "completed" — failing runs read as healthy. A partial roster
+ * (the removal pass is skipped) and a refused mass-removal also fail the run, after the rows that
+ * were fetched have been refreshed.
  */
 import { PrismaClient } from '@prisma/client';
 import { getSettings } from '../src/lib/settings';
 import { fetchAccount, fetchUsers, fetchSecurityTests } from '../src/lib/knowbe4';
+import { errText } from '../src/lib/errors';
 
 const prisma = new PrismaClient();
 
@@ -29,7 +36,7 @@ export async function run(opts: { days?: number } = {}) {
   const s = await getSettings(prisma);
   if (!s.knowbe4.enabled) {
     console.log('KnowBe4 is disabled in Settings — nothing to sync.');
-    return '';
+    return 'disabled in Settings';
   }
 
   // ── account ────────────────────────────────────────────────────────────────
@@ -37,13 +44,15 @@ export async function run(opts: { days?: number } = {}) {
   if (acct.status !== 'ok' || !acct.data) {
     const err = `${acct.status}${acct.httpStatus ? ` (HTTP ${acct.httpStatus})` : ''}${acct.error ? `: ${acct.error}` : ''}`;
     console.error(`account fetch failed: ${err}`);
-    await prisma.wardenKb4Account.upsert({
-      where: { id: 1 },
-      create: { id: 1, name: 'unknown', lastError: err },
-      update: { lastError: err, syncedAt: new Date() }
-    });
+    await prisma.wardenKb4Account
+      .upsert({
+        where: { id: 1 },
+        create: { id: 1, name: 'unknown', lastError: err },
+        update: { lastError: err, syncedAt: new Date() }
+      })
+      .catch((e) => console.error(`could not record the failure: ${errText(e)}`));
     process.exitCode = 1;
-    return '';
+    throw new Error(`KnowBe4 account fetch failed: ${err}. Nothing was synced.`);
   }
   const a = acct.data;
   console.log(`account: ${a.name} — ${a.subscription_level ?? '?'}, ${a.number_of_seats ?? '?'} seats, risk ${a.current_risk_score ?? '?'}`);
@@ -58,11 +67,19 @@ export async function run(opts: { days?: number } = {}) {
   if (!rows.length) {
     const err = `${users.status}${users.httpStatus ? ` (HTTP ${users.httpStatus})` : ''}${users.error ? `: ${users.error}` : ''}`;
     console.error(`user fetch failed: ${err}`);
-    await prisma.wardenKb4Account.update({ where: { id: 1 }, data: { lastError: err } }).catch(() => undefined);
+    await prisma.wardenKb4Account
+      .update({ where: { id: 1 }, data: { lastError: err } })
+      .catch((e) => console.error(`could not record the failure: ${errText(e)}`));
     process.exitCode = 1;
-    return '';
+    throw new Error(`KnowBe4 user fetch failed: ${err}. No users were synced — this is not an empty roster.`);
   }
+  /** Why this run is not a complete sync. Recorded as lastError and thrown once the rows are written. */
+  const problems: string[] = [];
   if (!complete) {
+    problems.push(
+      `roster INCOMPLETE (${users.status}${users.httpStatus ? `, HTTP ${users.httpStatus}` : ''}${users.error ? `: ${users.error.slice(0, 200)}` : ''}): ` +
+        `${rows.length} users refreshed, removals skipped`
+    );
     console.warn(
       `WARNING: roster fetch returned "${users.status}" with ${rows.length} users.\n` +
         '         Refreshing those rows, but SKIPPING removal of anyone absent — a partial\n' +
@@ -115,7 +132,8 @@ export async function run(opts: { days?: number } = {}) {
     if (stale > rows.length * 0.1) {
       const msg = `refused to remove ${stale} users (>10% of a ${rows.length}-user roster) — investigate KSAT before re-running`;
       console.error(`REFUSED: ${msg}`);
-      await prisma.wardenKb4Account.update({ where: { id: 1 }, data: { lastError: msg } }).catch(() => undefined);
+      // Recorded as lastError by the account upsert below, which used to overwrite it with null.
+      problems.push(msg);
     } else {
       removed = await prisma.wardenKb4User.deleteMany({ where: { syncedAt: { lt: now } } });
     }
@@ -138,7 +156,7 @@ export async function run(opts: { days?: number } = {}) {
       ),
       userCount: written,
       syncedAt: now,
-      lastError: null
+      lastError: problems.length ? problems.join('; ').slice(0, 1000) : null
     },
     update: {
       name: a.name,
@@ -154,7 +172,7 @@ export async function run(opts: { days?: number } = {}) {
       ),
       userCount: written,
       syncedAt: now,
-      lastError: null
+      lastError: problems.length ? problems.join('; ').slice(0, 1000) : null
     }
   });
 
@@ -176,7 +194,10 @@ export async function run(opts: { days?: number } = {}) {
   }
 
   const tests = await fetchSecurityTests(s.knowbe4);
-  if (tests.status === 'ok') {
+  if (tests.status !== 'ok') {
+    // Context only — nothing is stored from it — so it does not fail the sync. Said, not skipped.
+    console.warn(`  phishing simulations could not be read (${tests.status}${tests.httpStatus ? `, HTTP ${tests.httpStatus}` : ''}) — not the same as "none"`);
+  } else {
     const list = tests.data ?? [];
     const recent = list.filter((t) => {
       const d = asDate(t.started_at);
@@ -188,12 +209,20 @@ export async function run(opts: { days?: number } = {}) {
       console.log('  historical, and for most users reflect nothing that has been measured recently.');
     }
   }
+
+  const summary = `${written} users written, ${removed.count} stale rows removed`;
+  if (problems.length) {
+    // The fetched rows are written; the run still FAILS, so the scheduler and the banner say so.
+    process.exitCode = 1;
+    throw new Error(`KnowBe4 sync incomplete — ${problems.join('; ')} (${summary})`);
+  }
+  return summary;
 }
 
 // CLI entry point only. Importing this module (tick.ts does) must not run anything.
 if (process.argv[1]?.includes('sync-knowbe4')) {
   run()
     .then((r) => { if (r && typeof r !== 'string') console.log(JSON.stringify(r)); })
-    .catch((e) => { console.error(e); process.exitCode = 1; })
+    .catch((e) => { console.error(errText(e, 1000)); process.exitCode = 1; })
     .finally(() => prisma.$disconnect());
 }

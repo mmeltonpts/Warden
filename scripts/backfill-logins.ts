@@ -23,11 +23,18 @@
  * compromises from the noise.
  *
  * Read-only against Google.
+ *
+ * TIME LIMIT (0.1.37). The login report is read through the GAM run ledger's launcher, which stops any GAM run after
+ * 2 hours (it had no limit before). That is far more than a few months of sign-ins need; if a very long --since is
+ * stopped at the limit, the script fails loudly (nothing is half-written) — run it again with a later --since, since
+ * the history it builds is only as long as the baseline window anyway.
  */
 import { PrismaClient } from '@prisma/client';
 import { fetchLoginEvents } from '../src/lib/loginscan';
+import { GAM_TIMEOUT_MAX_MS } from '../src/lib/gam-ledger';
 import { buildBaseline, assessRisk, ipPrefix, type RawLoginEvent } from '../src/lib/baseline';
 import { getSettings } from '../src/lib/settings';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
 
@@ -58,7 +65,9 @@ export async function run() {
   console.log(`fetching sign-in events for ${scanDomains.join(', ')} since ${since.toISOString()}`);
   console.log('(this is one paginated API call, not a per-mailbox scan — but four months is a lot of pages)\n');
 
-  const events = await fetchLoginEvents(settings.gamPath, since, scanDomains);
+  // The launcher's ceiling (2 hours): this read had no kill timer before 0.1.37, and the scan's 30-minute default would
+  // stop a months-long backfill.
+  const events = await fetchLoginEvents(settings.gamPath, since, scanDomains, GAM_TIMEOUT_MAX_MS);
   console.log(`fetched ${events.length.toLocaleString()} events`);
   if (!events.length) {
     console.log('nothing returned — check GAM auth and the --since date');
@@ -183,7 +192,7 @@ export async function run() {
 }
 
 if (process.argv[1]?.includes('backfill-logins')) {
-  run()
+  runByHand('backfill-logins', () => run())
     .catch((e) => { console.error(e); process.exitCode = 1; })
     .finally(() => prisma.$disconnect());
 }

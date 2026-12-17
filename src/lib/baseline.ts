@@ -23,6 +23,7 @@
  * safety, not risk, and is scored accordingly.
  */
 import type { NetClass } from './rdap';
+import { SCORING_CLASSES, identityOnly, plainReasons, scopeClasses, sensitiveScopes } from './scope-classes';
 
 export interface RawLoginEvent {
   mailbox: string;
@@ -64,6 +65,19 @@ export function ipPrefix(ip: string | null | undefined): string | null {
   return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
 }
 
+/**
+ * Is this address inside the district's egress range, written as the start of the address as Google sees it
+ * (Settings → Sign-in risk → `districtIpPrefix`, e.g. "203.0.113." for a /24)? The one matcher for that prefix:
+ * the sign-in scan's on-network adjustment (scripts/scan-logins.ts) and, since 0.1.36, the key watch's egress
+ * check (src/lib/key-watch.ts, keyWatch.egressPrefixes or this same prefix). A text prefix, compared trimmed and
+ * without regard to case (IPv6 hex). A blank prefix or address is never a match.
+ */
+export function onDistrictPrefix(ip: string | null | undefined, prefix: string | null | undefined): boolean {
+  const p = String(prefix ?? '').trim().toLowerCase();
+  const a = String(ip ?? '').trim().toLowerCase();
+  return p.length > 0 && a.length > 0 && a.startsWith(p);
+}
+
 /** Hosting / VPN / datacenter ASNs. An interactive staff login should not come from one. */
 const DATACENTER_ASNS = new Set([
   '174', //    Cogent — attacker source, first confirmed takeover
@@ -84,6 +98,22 @@ const DATACENTER_ASNS = new Set([
   '9009', //   M247
   '212238' //  Datacamp
 ]);
+
+/**
+ * Whether an ASN is on the hosting / VPN / datacenter list above (0.1.32). For DISPLAY and the
+ * bulk-close hold only — the "VPN/hosting/proxy" suffix in the queue's Where column, and the rule that a
+ * flag on one of these networks is never bulk-closed whatever RDAP said. Scoring does not call this
+ * (assessRisk reads the list directly, and RDAP overrides it there), so it changes no score.
+ *
+ * Accepts the stored form ("174") and the printed form ("AS174", any case, surrounding spaces). A null,
+ * empty or non-numeric value is false: a missing ASN is not evidence of hosting (the bulk-close rule
+ * holds a null ASN for its own reason).
+ */
+export function isDatacenterAsn(asn: string | null | undefined): boolean {
+  if (typeof asn !== 'string') return false;
+  const n = asn.trim().replace(/^as/i, '');
+  return /^\d+$/.test(n) && DATACENTER_ASNS.has(String(Number(n)));
+}
 
 /** Challenge methods that can be relayed in real time by an adversary-in-the-middle. */
 const RELAYABLE = /(idv_preregistered_phone|device_prompt|idv_|sms|prompt)/i;
@@ -166,13 +196,67 @@ export interface NetVerdict {
 /**
  * The OAuth app authorized during a sign-in's "Allowing an app access to Google data"
  * action, resolved from the token audit log by the scanner (assessRisk itself does no I/O).
- * `mailAccess` is true when any granted scope can read or change Gmail — the token-takeover
- * path a password reset does not revoke. Lets a benign identity consent say it is benign,
- * and a mail-capable grant score like the persistence it is.
+ * `scopes` is every scope the grant carries; what they mean is src/lib/scope-classes.ts (0.1.31).
+ * Lets a benign identity consent say it is benign, and a grant that can read or change mail or
+ * reach admin APIs score like the persistence it is.
  */
 export interface AppGrant {
   name: string;
+  /** Every scope of the grant. Absent = could not be read (an older caller): judged by mailAccess alone. */
+  scopes?: readonly string[];
+  /** Can read or change mail (mailRead or mailWrite). Derived from scopes when they are present. */
   mailAccess: boolean;
+}
+
+/** An app's own name in a reason: one line, bounded, and no " — " (the separator the reason parsers read). */
+function grantName(name: string): string {
+  return String(name ?? '').replace(/\s+/g, ' ').replace(/—/g, '-').trim().slice(0, 120) || '(unnamed app)';
+}
+
+/**
+ * The reason for a resolved "app access" consent, and whether it scores. Exported for the tests and for
+ * flag-close.ts, which reads the identity-only wording back (identityGrantScopes).
+ *
+ *  - a class that scores (mail read, mail write, admin) → +45, review-framed: "App granted mail access at
+ *    this sign-in: …" (or "admin or cloud access" when no mail class);
+ *  - every scope a known sign-in scope (identityOnly) → "… — sign-in/identity only (scopes: …)", the
+ *    scopes listed so the auto-close can check them again;
+ *  - anything else (Drive, contacts, scopes Warden does not classify) → named, "; not scored", 0 — until
+ *    a district has measured them;
+ *  - scopes not read → said so, 0.
+ */
+export function grantReason(grant: AppGrant): { score: number; reason: string } {
+  const name = grantName(grant.name);
+  if (!grant.scopes) {
+    return grant.mailAccess
+      ? { score: 45, reason: `App granted mail access at this sign-in: ${name} — can read or change mail (a mail client like Outlook is normal; an unfamiliar name is not)` }
+      : { score: 0, reason: `App granted access at this sign-in: ${name} — its scopes could not be read; not scored` };
+  }
+  const scopes = [...new Set(grant.scopes.map((s) => String(s).trim()).filter(Boolean))];
+  const classes = scopeClasses(scopes);
+  const scoring = classes.filter((c) => (SCORING_CLASSES as readonly string[]).includes(c));
+  if (scoring.length) {
+    const mail = classes.includes('mailRead') || classes.includes('mailWrite');
+    return {
+      score: 45,
+      reason:
+        `App granted ${mail ? 'mail' : 'admin or cloud'} access at this sign-in: ${name} — ${plainReasons(classes).join(', ')} ` +
+        '(a mail client like Outlook is normal; an unfamiliar name is not)'
+    };
+  }
+  if (identityOnly(scopes)) {
+    return { score: 0, reason: `App granted access at this sign-in: ${name} — sign-in/identity only (scopes: ${scopes.join(' ')})` };
+  }
+  if (!scopes.length) return { score: 0, reason: `App granted access at this sign-in: ${name} — its scopes could not be read; not scored` };
+  const shown = sensitiveScopes(scopes);
+  const list = (shown.length ? shown : scopes).slice(0, 6);
+  const more = (shown.length ? shown : scopes).length - list.length;
+  return {
+    score: 0,
+    reason:
+      `App granted access at this sign-in: ${name} — ${plainReasons(classes).join(', ')}; not scored ` +
+      `(scopes: ${list.join(' ')}${more > 0 ? ` +${more} more` : ''})`
+  };
 }
 
 export const FLAG_THRESHOLD = 50;
@@ -368,19 +452,16 @@ export function assessRisk(
     // The consent is not the signal — what was granted is. An identity-only app ("sign in
     // with Google") is benign, and saying so is what lets a flag raised for other reasons
     // show plainly that the app grant was not the problem. A grant that can read or change
-    // mail is the token-takeover path a password reset does not revoke, so it scores — but
-    // like filter creation, not on its own: a native mail client (Outlook, Apple Mail)
-    // legitimately holds a mail scope, and flagging every one of those is how a queue dies.
-    if (grant?.mailAccess) {
-      score += 45;
-      reasons.push(
-        `App granted mail access at this sign-in: ${grant.name} — can read or change mail ` +
-          '(a mail client like Outlook is normal; an unfamiliar name is not)'
-      );
-    } else if (grant) {
-      reasons.push(
-        `App granted access at this sign-in: ${grant.name} — sign-in/identity only, no mail access`
-      );
+    // mail, or reach admin or cloud APIs, is the token-takeover path a password reset does
+    // not revoke, so it scores — but like filter creation, not on its own: a native mail
+    // client (Outlook, Apple Mail) legitimately holds a mail scope, and flagging every one of
+    // those is how a queue dies. Since 0.1.31 "mail" includes READING it (gmail.readonly,
+    // gmail.metadata — review G5), and Drive and contacts are named but score 0 until measured
+    // (grantReason, src/lib/scope-classes.ts).
+    if (grant) {
+      const g = grantReason(grant);
+      score += g.score;
+      reasons.push(g.reason);
     } else {
       reasons.push('An app was granted access at this sign-in — could not resolve which app from the token log');
     }

@@ -21,9 +21,12 @@
  * Destructive calls are gated on WARDEN_ALLOW_DESTRUCTIVE, mirroring Sentinel's
  * ALGO_ALLOW_REAL_DEVICES. A dev box must not be one typo away from a district-wide
  * mail deletion.
+ *
+ * Every GAM run here goes through runGam (src/lib/gam-exec.ts, 0.1.37): the path allow-list,
+ * the argument-shape check, the run ledger's start row BEFORE GAM starts, a minimal environment
+ * and one end row. gam-exec.ts must never import this file (gam-read.ts does; that would be a
+ * cycle), so this file imports gam-exec directly rather than gam-read.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
-import { createWriteStream, type WriteStream } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -31,6 +34,14 @@ import {
   protectedSubjectsWithDefaults, type SweepLimits
 } from './sweep-gate';
 import { assertSafeExecutable, executableReason, GAM_EXECUTABLE } from './exec-path';
+import { currentDestructiveGate, trustedGateEnv } from './app-env';
+import {
+  DEFAULT_FLAG_CLASSES, classesOfScope, plainReasons, scopeClasses, sensitiveOf, sensitiveScopes, withMandatoryFlags,
+  type ScopeClass, type SensitiveClass
+} from './scope-classes';
+import { nameAllowMatch } from './oauth-grants';
+import { runGam, GAM_BUFFER_MAX_BYTES } from './gam-exec';
+import { errText } from './errors';
 
 // Fixed by the installer's layout. The env override exists only for running tests and
 // development off-host; it does not belong in a deployed .env.
@@ -44,13 +55,27 @@ export class UnsafeQueryError extends Error {
 }
 
 export class DestructiveDisabledError extends Error {
-  constructor() {
+  /** `reason`: why the gate is closed when it is not simply unset (a gate variable in the app's .env). */
+  constructor(reason?: string) {
     super(
-      'Destructive operations are disabled. Set WARDEN_ALLOW_DESTRUCTIVE=1 on the ' +
-        'production host to enable sweeps.'
+      reason
+        ? `Destructive operations are disabled: ${reason}`
+        : 'Destructive operations are disabled. Set WARDEN_ALLOW_DESTRUCTIVE=1 on the ' +
+            'production host to enable sweeps.'
     );
     this.name = 'DestructiveDisabledError';
   }
+}
+
+/**
+ * The host gate, checked before every destructive call: WARDEN_ALLOW_DESTRUCTIVE exactly 1 in
+ * this process's environment AND no destructive or sweep gate variable in the application's own
+ * env files (app-env.ts / host-gate.ts) — systemd's EnvironmentFile= overrides the root-owned
+ * drop-in, so a value the warden user wrote there must never open the gate or raise a ceiling.
+ */
+export function assertDestructiveAllowed(env: Record<string, string | undefined> = process.env): void {
+  const g = currentDestructiveGate(env);
+  if (!g.allowed) throw new DestructiveDisabledError(g.closedBy === 'app-env' ? g.reason : undefined);
 }
 
 /**
@@ -139,7 +164,7 @@ const MAX_USERS_ARG = 100_000;
  * re-checked against the ceiling here, at the call that builds the command, so a caller that
  * skipped the scope check still cannot pass a domain's worth of mailboxes.
  */
-export function sweepTargetArgs(mailboxes: readonly string[], caps: Pick<SweepLimits, 'maxMailboxes'> = sweepCaps()): string[] {
+export function sweepTargetArgs(mailboxes: readonly string[], caps: Pick<SweepLimits, 'maxMailboxes'> = sweepCaps(trustedGateEnv())): string[] {
   const list = [...new Set(mailboxes.map((m) => String(m ?? '').trim().toLowerCase()).filter(Boolean))];
   if (!list.length) {
     throw new UnsafeQueryError('Sweep refused: the scope found no mailbox the sweep may act in, so there is nothing to point GAM at.');
@@ -164,7 +189,8 @@ export function sweepTargetArgs(mailboxes: readonly string[], caps: Pick<SweepLi
  * GamSettings built by hand cannot hand GAM 0 ("no limit") or more than the host ceiling.
  */
 export function sweepArgs(settings: GamSettings, mailboxes: readonly string[], query: string): string[] {
-  const caps = sweepCaps();
+  // The host ceiling as root set it: an untrusted (app-env / drifted) limit is never the one used.
+  const caps = sweepCaps(trustedGateEnv());
   return [
     ...sweepTargetArgs(mailboxes, caps),
     'trash', // never `delete`
@@ -188,7 +214,7 @@ export function runSweepInMailboxes(
   query: string,
   jobId: string
 ): Promise<RunResult> {
-  if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') throw new DestructiveDisabledError();
+  assertDestructiveAllowed();
   assertSweepSafe(query, settings);
   return run(settings, sweepArgs(settings, mailboxes, query), jobId, 'out');
 }
@@ -255,12 +281,22 @@ export function gamCompleted(exitCode: number, timedOut: boolean, stderr: string
  * failure — a bad query, a syntax error, exit 2 — is deliberately NOT matched: retrying it only
  * delays the loud failure the operator needs to see. A timeout is not transient either; it is
  * expensive and will almost certainly time out again, so the caller excludes it.
+ *
+ * A bare number is NOT a status code. A domain walk's stderr carries one progress line per mailbox,
+ * "Got 0 Messages for x@… (401/1360)", and a message count can be 500 too: matching \b500\b anywhere
+ * made every walk that failed past mailbox 401 "transient" and ran it twice more (up to 30 minutes
+ * each, inside the one sequential tick). So the (N/M) counters and "Got N" counts are dropped first,
+ * and a numeric code counts only next to an error word ("ERROR: 503", "HttpError 429", "status 500").
  */
 export function isTransientGamError(stderr: string): boolean {
-  const s = (stderr || '').toLowerCase();
+  const s = (stderr || '')
+    .toLowerCase()
+    .replace(/\(\d+\/\d+\)/g, ' ')
+    .replace(/\bgot \d+\b/g, 'got');
   return (
-    /\b401\b|invalid credentials|authentication failed|token (?:has been )?expired|expired or revoked|invalid_grant/.test(s) ||
-    /\b(429|500|502|503)\b|rate.?limit|ratelimitexceeded|userratelimitexceeded|backend ?error|internal (?:error|failure)|service unavailable|try again later|temporarily unavailable/.test(s)
+    /(?:error|status|code|failed|http\w*)\W{0,3}(?:401|429|500|502|503)\b/.test(s) ||
+    /invalid credentials|authentication failed|token (?:has been )?expired|expired or revoked|invalid_grant/.test(s) ||
+    /rate.?limit|ratelimitexceeded|userratelimitexceeded|backend ?error|internal (?:error|failure)|service unavailable|try again later|temporarily unavailable/.test(s)
   );
 }
 
@@ -283,76 +319,38 @@ async function run(
   return { exitCode, logPath, timedOut, completed: gamCompleted(exitCode, timedOut, stderr) };
 }
 
-/** Resolve once a write stream has flushed everything to disk — or has been destroyed by an error. */
-function flushed(ws: WriteStream): Promise<void> {
-  return new Promise((resolve) => {
-    if (ws.writableFinished || ws.destroyed) return resolve();
-    ws.once('finish', () => resolve());
-    ws.once('close', () => resolve());
-  });
-}
-
 /**
- * Spawn a program with stdout and stderr captured to two files, and resolve only once BOTH
- * files are completely on disk.
+ * Run GAM with stdout and stderr captured to two files, and resolve only once BOTH files are
+ * completely on disk.
  *
  * The child's `close` event means its pipes closed, not that the write streams have flushed
  * their last buffered chunk. The stderr stream was already awaited here, because the N/N
  * end-of-run check reads its final line; stdout was not. So a verify could open its CSV a few
  * milliseconds before the tail was written and parse fewer rows than GAM printed — zero, if the
  * only survivors were in that tail — and report "Verified clean". Same bug, other stream.
+ * runGam's file mode awaits both streams' close before it resolves.
  *
- * A stream error (ENOSPC, EACCES) rejects, so it reaches the job as ERROR; it is never a
- * silently shorter file, and never an unhandled 'error' event that takes the process down.
+ * A stream error (ENOSPC, EACCES), an output file that cannot be opened, a GAM that cannot be
+ * started, and a run the ledger could not record (GAM never started — S9) all REJECT, so they
+ * reach the job as ERROR; never a silently shorter or empty file.
  */
-export function captureToFiles(
+export async function captureToFiles(
   bin: string,
   args: string[],
   outPath: string,
   errPath: string,
   timeoutMs: number
 ): Promise<{ exitCode: number; timedOut: boolean }> {
-  return new Promise((resolve, reject) => {
-    const out = createWriteStream(outPath);
-    const err = createWriteStream(errPath);
-    let streamError: Error | null = null;
-    out.on('error', (e) => { streamError ??= e; });
-    err.on('error', (e) => { streamError ??= e; });
-
-    let child: ChildProcess;
-    try {
-      child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e) {
-      out.destroy();
-      err.destroy();
-      return reject(e);
-    }
-    child.stdout!.pipe(out);
-    child.stderr!.pipe(err);
-
-    let timedOut = false;
-    let settled = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      out.destroy();
-      err.destroy();
-      if (!settled) { settled = true; reject(e); }
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      void Promise.all([flushed(out), flushed(err)]).then(() => {
-        if (settled) return;
-        settled = true;
-        if (streamError) reject(streamError);
-        else resolve({ exitCode: code ?? -1, timedOut });
-      });
-    });
+  const r = await runGam(bin, args, {
+    label: 'GAM job capture',
+    timeoutMs,
+    stdout: { mode: 'file', path: outPath },
+    stderr: { mode: 'file', path: errPath }
   });
+  if (r.spawnError) {
+    throw Object.assign(new Error(`GAM could not be started: ${r.spawnError}`), r.spawnErrorCode ? { code: r.spawnErrorCode } : {});
+  }
+  return { exitCode: r.code ?? -1, timedOut: r.timedOut };
 }
 
 /** Read-only enumeration. Safe to run at any time. */
@@ -478,17 +476,21 @@ export function flagsFromAccountCheck(text: string): string[] {
    * ed-tech consent — 30 of 31 risky-action events in September — and a check that fires
    * on every Chromebook app is a check that gets ignored.
    *
-   * What matters is a grant that can READ MAIL or CHANGE MAIL SETTINGS. That is
-   * persistence which survives a password reset, which is the entire question this job is
-   * asking. Reported as "review", not as a finding: a legitimate mail client looks the
-   * same from here, and a human has to name the app.
+   * What matters is a grant that can READ MAIL or CHANGE MAIL (including its settings), or reach
+   * admin or cloud APIs. That is persistence which survives a password reset, which is the entire
+   * question this job is asking. Reported as "review", not as a finding: a legitimate mail
+   * client looks the same from here, and a human has to name the app.
+   *
+   * Every scope URL in the text is classified by scopeClasses (src/lib/scope-classes.ts), exactly —
+   * until 0.1.31 a regex here missed gmail.readonly and gmail.metadata, so an app that reads every
+   * email did not count. Drive and contacts are not flagged here (recorded-only by default; the
+   * per-app account scan honours Settings → OAuth grants → Flag these classes).
    */
-  const mailScopes = text.match(
-    /https:\/\/(?:mail\.google\.com\/?|www\.googleapis\.com\/auth\/gmail\.(?:modify|settings\.basic|settings\.sharing|compose|send))/g
-  );
-  if (mailScopes?.length) {
-    flags.push(`OAUTH MAIL SCOPES (${new Set(mailScopes).size} distinct — review the apps)`);
-  }
+  const scopes = [...new Set(text.match(/https:\/\/[^\s,"'<>()]+/g) ?? [])];
+  const mail = scopes.filter((s) => classesOfScope(s).some((c) => c === 'mailRead' || c === 'mailWrite'));
+  if (mail.length) flags.push(`OAUTH MAIL SCOPES (${mail.length} distinct — review the apps)`);
+  const admin = scopes.filter((s) => classesOfScope(s).includes('admin'));
+  if (admin.length) flags.push(`OAUTH ADMIN OR DATA SCOPES (${admin.length} distinct — review the apps)`);
   return flags;
 }
 
@@ -519,17 +521,26 @@ export function sweptMailboxCounts(stdout: string): Map<string, number> {
   return out;
 }
 
-/** One GAM call with stdout and stderr captured as text — both drained, never an unread pipe. */
-function gamText(settings: GamSettings, args: string[]): Promise<{ out: string; code: number }> {
-  return new Promise((resolve) => {
-    let o = '';
-    const c = spawn(settings.gamPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    c.stdout.on('data', (d) => (o += d));
-    c.stderr.on('data', (d) => (o += d));
-    const t = setTimeout(() => c.kill('SIGKILL'), settings.scanTimeoutSeconds * 1000);
-    c.on('error', () => { clearTimeout(t); resolve({ out: o, code: -1 }); });
-    c.on('close', (code) => { clearTimeout(t); resolve({ out: o, code: code ?? -1 }); });
-  });
+/**
+ * One GAM call with stdout and stderr captured as text, merged in arrival order — both drained,
+ * never an unread pipe — through runGam, killed at the job timeout. Never rejects: a run that
+ * could not start, or that GAM was never started for (a refused shape, or the run ledger could
+ * not record it — S9), is code -1 with the reason as its text, which every caller reads as failed.
+ */
+async function gamText(settings: GamSettings, args: string[]): Promise<{ out: string; code: number }> {
+  try {
+    const r = await runGam(settings.gamPath, args, {
+      label: 'GAM label/trash',
+      timeoutMs: settings.scanTimeoutSeconds * 1000,
+      stdout: { mode: 'buffer', maxBytes: GAM_BUFFER_MAX_BYTES },
+      stderr: 'merge'
+    });
+    return { out: r.stdout, code: r.code ?? -1 };
+  } catch (e) {
+    const why = errText(e);
+    console.error(`[warden] GAM ${args[0] ?? ''} … ${args.slice(2, 4).join(' ')} was not run: ${why}`);
+    return { out: why, code: -1 };
+  }
 }
 
 /**
@@ -637,7 +648,7 @@ export async function runTrashSelected(
   /** The ids GAM reported trashed, per mailbox — the set `verifyTrashedIds` reads back. */
   trashedByBox: Map<string, string[]>;
 }> {
-  if (process.env.WARDEN_ALLOW_DESTRUCTIVE !== '1') throw new DestructiveDisabledError();
+  assertDestructiveAllowed();
   assertGamPath(settings.gamPath);
 
   const byBox = new Map<string, string[]>();
@@ -756,24 +767,44 @@ export async function verifyTrashedIds(
  * each block headed `===== <name> (exit N[, TIMED OUT]) =====`.
  *
  * Verdict is deliberately conservative: anything that can persist past a password reset
- * (a filter, forwarding, a delegate, an app password, or an OAuth app that can read or
- * change mail) is surfaced for REVIEW with a human to name it, because a legitimate mail
- * client and an attacker's grant look identical from here. A check that did not complete
- * makes the whole result INCONCLUSIVE — silence must never read as clean.
+ * (a filter, forwarding, a delegate, an app password, or an OAuth app in a flagged class —
+ * by default one that can read or change mail or reach admin APIs) is surfaced for REVIEW
+ * with a human to name it, because a legitimate mail client and an attacker's grant look
+ * identical from here. A check that did not complete makes the whole result INCONCLUSIVE —
+ * silence must never read as clean.
  */
 export interface OAuthApp {
   clientId: string;
   name: string;
   scopes: string[];
+  /** scopeClasses(scopes): what the app can do (src/lib/scope-classes.ts). */
+  classes: ScopeClass[];
+  /** Can read or change mail (class mailRead or mailWrite). */
   mailAccess: boolean;
-  /** On your OAuth-grant allow-list (by client ID or name) — so a mail scope here is expected. */
+  /** Has a class Settings → OAuth grants → Flag these classes names (default: mail read/write, admin). */
+  flagged?: boolean;
+  /** Its CLIENT ID is on the OAuth-grant allow-list — so its access here is expected. */
   allowed?: boolean;
+  /**
+   * Its NAME matches an allowed-name pattern but its client ID is not allow-listed (review G3). Never
+   * clears the app: an attacker's app can call itself "Outlook Sync". It still counts for review.
+   */
+  nameMatch?: string | null;
+  /**
+   * GAM's `nativeApp:` for the token (0.1.34): true = Google says the app is installed on a device (iOS or
+   * Mac Mail, an Android or desktop app) — a person adds their own account to it, so it can never be classed
+   * a district service app (src/lib/oauth-clients.ts). Null when the output did not say. Any "True" line in
+   * the app's block wins over a "False" one: the safe reading.
+   */
+  nativeApp: boolean | null;
 }
 
 /** The OAuth-grant allow-list, as parseAccountCheck consumes it. */
 export interface GrantAllowList {
   clientIds: Set<string>;
   namePatterns: string[];
+  /** oauthWatch.flagClasses. Default: mail read, mail write, admin — which count whatever this holds. */
+  flagClasses?: Iterable<SensitiveClass>;
 }
 export interface AccountMechanism {
   name: string;
@@ -786,9 +817,6 @@ export interface AccountCheckReport {
   mechanisms: AccountMechanism[];
   apps: OAuthApp[];
 }
-
-export const MAIL_SCOPE =
-  /^https:\/\/(?:mail\.google\.com\/?|www\.googleapis\.com\/auth\/gmail\.(?:modify|settings\.basic|settings\.sharing|compose|send|insert|labels))/;
 
 function blockOf(blob: string, name: string): { body: string; exit: number; timedOut: boolean } | null {
   // Line-based rather than one big RegExp: the headers are `===== <name> (exit N[, TIMED OUT]) =====`.
@@ -825,9 +853,20 @@ export function parseOAuthApps(body: string): OAuthApp[] {
         scopes.push(t);
       }
     }
-    apps.push({ clientId, name, scopes, mailAccess: scopes.some((x) => MAIL_SCOPE.test(x)) });
+    const classes = scopeClasses(scopes);
+    // nativeApp is its own line in the app's block ("    nativeApp: True"); anchored, so a display name that
+    // contains the words is not read as one.
+    const native = [...p.matchAll(/^\s*nativeApp:\s*(True|False)\s*$/gim)].map((m) => m[1].toLowerCase() === 'true');
+    const nativeApp = native.length ? native.includes(true) : null;
+    apps.push({ clientId, name, scopes, classes, mailAccess: classes.includes('mailRead') || classes.includes('mailWrite'), nativeApp });
   }
   return apps;
+}
+
+/** An app's access in plain words ("can read every email, can send and change mail"), or "no scopes listed". */
+export function appAccessWords(a: Pick<OAuthApp, 'classes'>): string {
+  const w = plainReasons(a.classes);
+  return w.length ? w.join(', ') : 'no scopes listed';
 }
 
 export function parseAccountCheck(blob: string, allow?: GrantAllowList): AccountCheckReport {
@@ -868,33 +907,47 @@ export function parseAccountCheck(blob: string, allow?: GrantAllowList): Account
     return { review: n > 0, summary: n === 0 ? 'none' : `${n}`, detail: [] };
   });
 
-  // OAuth apps: listed in full, those with mail access flagged for review.
+  // OAuth apps: listed in full, those in a flagged class (default: mail read/write, admin) for review.
   const tb = blockOf(blob, 'tokens');
   let apps: OAuthApp[] = [];
   if (!tb || tb.timedOut || (tb.exit !== 0 && tb.exit !== 60)) {
     mechanisms.push({ name: 'Connected apps (OAuth)', status: 'failed', summary: 'did not complete', detail: [] });
   } else {
-    // An app is allowed if its client ID is pinned, or its name matches an allow-pattern (iOS,
-    // Apple Mail, Outlook…). A mail scope on an allow-listed app is EXPECTED — a native mail
-    // client legitimately holds one — so it does not count toward "review". Only mail-capable
-    // apps that are NOT allow-listed are worth a human glance.
-    const nameAllowed = (name: string) =>
-      !!allow && allow.namePatterns.some((pat) => pat && name.toLowerCase().includes(pat.toLowerCase()));
-    apps = parseOAuthApps(tb.body).map((a) => ({
-      ...a,
-      allowed: !!allow && ((!!a.clientId && allow.clientIds.has(a.clientId)) || nameAllowed(a.name))
-    }));
-    const mailUnallowed = apps.filter((a) => a.mailAccess && !a.allowed);
-    const mailAllowed = apps.filter((a) => a.mailAccess && a.allowed);
+    // An app is allowed only if its CLIENT ID is pinned. Its access is then EXPECTED — a native mail
+    // client legitimately holds a mail scope — so it does not count toward "review". A NAME match
+    // (iOS, Apple Mail, Outlook…) used to clear it too (review G3): an attacker's app called "Outlook
+    // Sync" made the account check read clean. A name match now only says so beside the app; it still
+    // counts for review until its client ID is allow-listed.
+    // Mail read, mail write and admin always count (MANDATORY_FLAG_CLASSES); the setting can only add.
+    const flagClasses = new Set<string>(withMandatoryFlags(allow?.flagClasses ?? DEFAULT_FLAG_CLASSES));
+    apps = parseOAuthApps(tb.body).map((a) => {
+      const allowed = !!allow && !!a.clientId && allow.clientIds.has(a.clientId);
+      return {
+        ...a,
+        flagged: a.classes.some((c) => flagClasses.has(c)),
+        allowed,
+        nameMatch: allowed || !allow ? null : nameAllowMatch(a.name, allow.namePatterns)
+      };
+    });
+    const unallowed = apps.filter((a) => a.flagged && !a.allowed);
+    const allowedFlagged = apps.filter((a) => a.flagged && a.allowed);
+    const byName = unallowed.filter((a) => a.nameMatch);
+    const recorded = apps.filter((a) => !a.flagged && sensitiveOf(a.classes).length);
+    const s = apps.length === 1 ? '' : 's';
     mechanisms.push({
       name: 'Connected apps (OAuth)',
-      status: mailUnallowed.length ? 'review' : 'clean',
-      summary: mailUnallowed.length
-        ? `${mailUnallowed.length} of ${apps.length} app${apps.length === 1 ? '' : 's'} can read or change mail and are NOT allow-listed — confirm you recognise them${mailAllowed.length ? ` (${mailAllowed.length} allow-listed)` : ''}`
-        : mailAllowed.length
-          ? `${apps.length} app${apps.length === 1 ? '' : 's'}; ${mailAllowed.length} with mail access, all allow-listed`
-          : `${apps.length} app${apps.length === 1 ? '' : 's'}, none with mail access`,
-      detail: mailUnallowed.map((a) => `${a.name} — ${a.scopes.filter((x) => MAIL_SCOPE.test(x)).join(', ')}`)
+      status: unallowed.length ? 'review' : 'clean',
+      summary: unallowed.length
+        ? `${unallowed.length} of ${apps.length} app${s} can read or change mail or have admin access and are NOT allow-listed by client ID — confirm you recognise them` +
+          (byName.length ? ` (${byName.length} match an allowed app NAME, which an app can copy — allow-list the client ID if it is the real app)` : '') +
+          (allowedFlagged.length ? ` (${allowedFlagged.length} allow-listed)` : '')
+        : allowedFlagged.length
+          ? `${apps.length} app${s}; ${allowedFlagged.length} with mail or admin access, all allow-listed by client ID`
+          : `${apps.length} app${s}, none with mail or admin access` +
+            (recorded.length ? `; ${recorded.length} with other data access (${[...new Set(recorded.flatMap((a) => plainReasons(sensitiveOf(a.classes))))].join(', ')}) — listed below, not a finding` : ''),
+      detail: unallowed.map(
+        (a) => `${a.name} — ${appAccessWords(a)}${a.nameMatch ? ` (name matches allowed "${a.nameMatch}"; client ID not allow-listed)` : ''}: ${sensitiveScopes(a.scopes).join(', ')}`
+      )
     });
   }
 

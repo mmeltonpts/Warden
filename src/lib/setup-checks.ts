@@ -3,7 +3,6 @@
  * the real error text, because "it didn't work" during setup is only useful if it says
  * which step failed and why.
  */
-import { execFile } from 'node:child_process';
 import type { PrismaClient } from '@prisma/client';
 import { errText } from './errors';
 import { getSettings } from './settings';
@@ -13,6 +12,7 @@ import { kb4Health } from './knowbe4';
 import { aiHealth } from './ai';
 import { HOST_CMD } from './runtime';
 import { assertGamPath } from './gam';
+import { gamRaw, type GamRawResult } from './gam-read';
 
 export interface Check {
   name: string;
@@ -21,19 +21,33 @@ export interface Check {
   link?: string;
 }
 
-function run(bin: string, args: string[], timeoutMs = 90_000): Promise<{ code: number | null; out: string }> {
-  return new Promise((resolve) => {
-    // execFile buffers stdout AND stderr, so neither pipe can fill and block GAM.
-    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-      const out = `${stdout ?? ''}\n${stderr ?? ''}`.trim();
-      if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-        resolve({ code: null, out: `cannot execute ${bin} — not found` });
-        return;
-      }
-      const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code?: number }).code) : -1) : 0;
-      resolve({ code, out: err && !out ? errText(err) : out });
-    });
-  });
+/** stdout cap for one wizard check. Over it GAM is stopped and the check fails. */
+const CHECK_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * One GAM check, through gamRaw (runGam: both pipes drained, a timeout, the run ledger's start row before GAM
+ * starts). Never rejects: a GAM that could not be started, or was never started (a refused argument shape, or a
+ * start the run ledger could not record), is a failed check with the reason — reported, not a crash.
+ */
+async function run(gamPath: string, args: string[], timeoutMs = 90_000): Promise<{ code: number | null; out: string }> {
+  let r: GamRawResult;
+  try {
+    r = await gamRaw(gamPath, args, timeoutMs, { maxBytes: CHECK_MAX_BYTES, label: 'Setup wizard GAM check' });
+  } catch (e) {
+    return { code: -1, out: errText(e) };
+  }
+  if (r.spawnErrorCode === 'ENOENT') return { code: null, out: `cannot execute ${gamPath} — not found` };
+  const out = `${r.out}\n${r.stderr}`.trim();
+  const why = r.spawnError
+    ? `GAM could not be started: ${r.spawnError}`
+    : r.timedOut
+      ? `GAM timed out after ${Math.round(timeoutMs / 1000)}s`
+      : r.tooLarge
+        ? `GAM printed more than ${Math.round(CHECK_MAX_BYTES / (1024 * 1024))} MB, so it was stopped`
+        : r.code !== 0
+          ? `GAM exited ${r.code}`
+          : '';
+  return { code: r.code, out: out || why };
 }
 
 const firstLines = (s: string, n = 4) => s.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, n).join(' · ');

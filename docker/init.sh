@@ -4,7 +4,8 @@
 #
 #   ./docker/init.sh
 #
-# Re-running keeps the existing secrets, the destructive gate and the sweep limits, and offers
+# Re-running keeps the existing secrets, the destructive gate, the sweep limits and the
+# auto-contain gate and caps, and offers
 # the current answers as defaults. Anything else added to .env by hand is not kept. The
 # database password and WARDEN_MASTER_KEY must never change once data exists: the master
 # key unwraps every credential saved in the console.
@@ -85,6 +86,13 @@ WARDEN_SWEEP_MAX_SCOPE_AGE_MIN="${WARDEN_SWEEP_MAX_SCOPE_AGE_MIN:-}"
 WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS="${WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS:-}"
 # 1 lets an ADMIN remove a built-in protected subject ([Phish Alert], DO NOT OPEN, ...) in Settings.
 WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS="${WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS:-}"
+
+# Gate on AUTOMATIC suspension by the data-export watch. Leave 0 until its alert mode has run for
+# a while and you have read what it would have suspended; then 1 and "docker compose up -d".
+# Ceilings blank = the built-in defaults (2 an hour, 5 a day).
+WARDEN_ALLOW_AUTOCONTAIN="${WARDEN_ALLOW_AUTOCONTAIN:-0}"
+WARDEN_AUTOCONTAIN_MAX_PER_HOUR="${WARDEN_AUTOCONTAIN_MAX_PER_HOUR:-}"
+WARDEN_AUTOCONTAIN_MAX_PER_DAY="${WARDEN_AUTOCONTAIN_MAX_PER_DAY:-}"
 EOF
 
 cat <<EOF

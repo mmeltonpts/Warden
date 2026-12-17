@@ -4,12 +4,13 @@ import Link from 'next/link';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
-import { freshnessFor } from '@/lib/freshness';
+import { freshnessForJob } from '@/lib/freshness';
 import { IngestStatus } from '@/components/IngestStatus';
 import { falconClient, falconHostLink } from '@/lib/crowdstrike';
 import { classify, isServiceUser, splitList, type ToolRow } from '@/lib/remote-tools';
 import { readToolSnapshot } from '@/lib/remote-tools-sync';
 import { Laptop, ShieldAlert } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -42,12 +43,12 @@ export default async function EdrPage({
   const tab = tabParam === 'tools' || tabParam === 'detections' ? tabParam : host ? 'detections' : 'action';
 
   const s = await getSettings(prisma);
-  const fresh = await freshnessFor(prisma, 'falcon', s.schedule.falconMinutes ?? 5);
+  const fresh = await freshnessForJob(prisma, s, 'falcon');
 
   if (!s.crowdstrike.enabled) {
     return (
       <div className="max-w-3xl space-y-3">
-        <h1 className="text-lg font-semibold">Endpoint detections</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Endpoint detections <HelpTip id="page.edr" /></h1>
         <div className="card text-sm">
           CrowdStrike is not enabled. Turn it on in{' '}
           <a className="underline" href="/settings?tab=CrowdStrike">Settings → CrowdStrike</a> and use
@@ -195,7 +196,7 @@ export default async function EdrPage({
     <div className="max-w-6xl space-y-4">
       <header className="space-y-1">
         <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <Laptop size={18} /> Endpoint detections
+          <Laptop size={18} /> Endpoint detections <HelpTip id="page.edr" />
         </h1>
         <p className="text-sm text-text-muted">
           From CrowdStrike Falcon, read-only. Warden cannot contain, kill or remediate &mdash; do that
@@ -236,7 +237,7 @@ export default async function EdrPage({
           </div>
           <p className="text-xs text-text-muted">
             Something ran here unblocked at high/critical severity, touched a known indicator, or drew
-            an OverWatch lead. Containment is read live from Falcon.
+            an OverWatch lead. Containment is read live from Falcon. <HelpTip id="edr.containment" />
             {containmentError && <> Containment could not be read: {containmentError}</>}
           </p>
           <table className="w-full border-collapse text-sm">

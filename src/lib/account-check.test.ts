@@ -51,13 +51,40 @@ describe('parseAccountCheck', () => {
     expect(r.apps.filter((a) => a.mailAccess).map((a) => a.name)).toEqual(['iOS']);
   });
 
-  it('treats an allow-listed mail app (by name) as expected, not review', () => {
+  it('a NAME match alone never clears a mail app — it is noted, and still counts for review (review G3)', () => {
+    // An attacker's app can call itself "iOS" or "Outlook Sync"; only the client ID is proof.
     const r = parseAccountCheck(CLEAN, { clientIds: new Set(), namePatterns: ['iOS'] });
     const apps = r.mechanisms.find((m) => m.name.startsWith('Connected apps'))!;
-    expect(apps.status).toBe('clean'); // iOS is allow-listed, so nothing left to review
-    expect(apps.detail).toEqual([]);
-    expect(r.verdict).toBe('clean');
-    expect(r.apps.find((a) => a.name === 'iOS')!.allowed).toBe(true);
+    expect(apps.status).toBe('review');
+    expect(apps.summary).toMatch(/1 match an allowed app NAME/);
+    // Its calendar scope is one Warden does not classify, and it says so.
+    expect(apps.detail.join(' ')).toMatch(
+      /iOS — can read every email, can send and change mail, other access Warden does not classify \(name matches allowed "iOS"; client ID not allow-listed\)/
+    );
+    expect(r.verdict).toBe('review');
+    const ios = r.apps.find((a) => a.name === 'iOS')!;
+    expect(ios.allowed).toBe(false);
+    expect(ios.nameMatch).toBe('iOS');
+  });
+
+  it('reading mail is mail access (review G5): a gmail.readonly app is review, a Drive-only app is listed but not a finding', () => {
+    const blob = CLEAN.replace('https://mail.google.com/', 'https://www.googleapis.com/auth/gmail.readonly');
+    const r = parseAccountCheck(blob, { clientIds: new Set(), namePatterns: [] });
+    expect(r.verdict).toBe('review');
+    expect(r.apps.find((a) => a.name === 'iOS')).toMatchObject({ mailAccess: true, classes: ['mailRead', 'other'], flagged: true });
+    const drive = CLEAN.replace('https://mail.google.com/', 'https://www.googleapis.com/auth/drive.readonly');
+    const d = parseAccountCheck(drive, { clientIds: new Set(), namePatterns: [] });
+    expect(d.verdict).toBe('clean');
+    expect(d.mechanisms.find((m) => m.name.startsWith('Connected apps'))!.summary).toMatch(/none with mail or admin access; 1 with other data access \(can read every Drive file\)/);
+    // …unless Settings → OAuth grants flags Drive too.
+    expect(parseAccountCheck(drive, { clientIds: new Set(), namePatterns: [], flagClasses: ['mailRead', 'mailWrite', 'admin', 'driveFull'] }).verdict).toBe('review');
+    // Mail always counts, whatever the setting holds (a list without mail was refused in Settings).
+    const mail = CLEAN.replace('https://mail.google.com/', 'https://www.googleapis.com/auth/gmail.readonly');
+    expect(parseAccountCheck(mail, { clientIds: new Set(), namePatterns: [], flagClasses: ['admin'] }).verdict).toBe('review');
+    expect(parseAccountCheck(mail, { clientIds: new Set(), namePatterns: [], flagClasses: ['driveFull'] }).verdict).toBe('review');
+    // drive.file is NOT every Drive file.
+    const file = CLEAN.replace('https://mail.google.com/', 'https://www.googleapis.com/auth/drive.file');
+    expect(parseAccountCheck(file, { clientIds: new Set(), namePatterns: [], flagClasses: ['driveFull'] }).verdict).toBe('clean');
   });
 
   it('allow-lists by exact client ID as well as name', () => {
@@ -128,5 +155,27 @@ describe('parseOAuthApps', () => {
     expect(apps).toHaveLength(2);
     expect(apps[0]).toMatchObject({ name: 'Thunderbird', mailAccess: true });
     expect(apps[1]).toMatchObject({ name: 'Zoom', mailAccess: false });
+  });
+
+  it('keeps GAM\'s nativeApp (0.1.34): True, False, or null when not printed — a name holding the words is not the field', () => {
+    const apps = parseOAuthApps(`  Client ID: aaa (1/3)
+    anonymous: False
+    displayText: iOS
+    nativeApp: True
+    scopes:
+      https://mail.google.com/
+    userKey: 1
+  Client ID: bbb (2/3)
+    anonymous: False
+    displayText: Example Add-on nativeApp: True
+    nativeApp: False
+    scopes:
+      https://mail.google.com/
+  Client ID: ccc (3/3)
+    displayText: Older Output
+    scopes:
+      https://mail.google.com/
+`);
+    expect(apps.map((a) => [a.clientId, a.nativeApp])).toEqual([['aaa', true], ['bbb', false], ['ccc', null]]);
   });
 });

@@ -30,11 +30,13 @@
  * that swept its own matches would have deleted them. A human reads the preview and decides.
  */
 import { PrismaClient } from '@prisma/client';
-import { spawn } from 'node:child_process';
 import { getSettings, notifyRecipients } from '../src/lib/settings';
-import { assertGamPath } from '../src/lib/gam';
-import { sendMail, render, defangUrl } from '../src/lib/mailer';
+import { gamRead } from '../src/lib/gam-read';
+import { messagesOutputReason } from '../src/lib/worker';
+import { sendMail, render, defangUrl, getBrand, type Message } from '../src/lib/mailer';
 import { huntTerms, attribute, UNATTRIBUTED, huntExclusions, isOwnTraffic } from '../src/lib/hunt';
+import { sendUnnotified } from '../src/lib/notice';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
 
@@ -45,19 +47,8 @@ function argDays(): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 30;
 }
 
-/** stderr inherited, never an unread pipe — see CLAUDE.md. */
-function gam(gamPath: string, args: string[], timeoutMs = 1_800_000): Promise<string> {
-  return new Promise((resolve) => {
-    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 hits.
-    assertGamPath(gamPath);
-    let out = '';
-    const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'inherit'] });
-    const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);
-    c.stdout.on('data', (d) => (out += d));
-    c.on('error', () => resolve(out));
-    c.on('close', () => { clearTimeout(t); resolve(out); });
-  });
-}
+/** The domain walk: GAM visits every mailbox for one query. */
+const HUNT_TIMEOUT_MS = 1_800_000;
 
 function splitCsv(line: string): string[] {
   const out: string[] = [];
@@ -128,9 +119,21 @@ export async function run() {
     // the flag is the outer limit of the hunt. Widen --days to reach older indicators.
     const own = { wardenFrom: s.mail?.from, protectedSubjects: s.protectedSubjects ?? [] };
     const query = `(${terms.join(' OR ')}) newer_than:${days}d in:anywhere ${huntExclusions(own)}`.trim();
-    const csv = await gam(s.gamPath, [
-      'domains_ns', s.domains.staff, 'print', 'messages', 'query', query, 'headers', 'From,To,Subject,Date'
-    ]);
+    // A walk GAM did not finish (exit code, a 60 without reaching the last mailbox, a timeout, a
+    // refused GAM path) THROWS, and so does output that is not the message list: a hunt that could
+    // not look must never read as "0 new hits" (review C1). stderr is drained and echoed, so the
+    // per-mailbox progress still shows in the scheduler log and decides completion (N/N).
+    const csv = await gamRead(
+      s.gamPath,
+      ['domains_ns', s.domains.staff, 'print', 'messages', 'query', query, 'headers', 'From,To,Subject,Date'],
+      // One retry at most: each pass of a domain walk can take up to HUNT_TIMEOUT_MS, and the tick
+      // is sequential, so two more passes would hold up the alerts ingest and sign-in verify for an
+      // hour or more before the loud failure. (Progress counters no longer read as status codes —
+      // see isTransientGamError — so only a real 401/429/5xx gets the one retry.)
+      { label: 'Indicator hunt (mailbox search)', timeoutMs: HUNT_TIMEOUT_MS, echoStderr: true, retries: 1 }
+    );
+    const why = messagesOutputReason(csv);
+    if (why) throw new Error(`Indicator hunt (mailbox search): ${why}. This is NOT "no hits" — the search could not be read.`);
     const lines = csv.split(/\r?\n/).filter(Boolean);
     if (lines.length > 1) {
       const header = splitCsv(lines[0]);
@@ -250,58 +253,97 @@ export async function run() {
   }
   if (DRY) { console.log('\n--dry: nothing written'); return `${fresh.length} would be recorded`; }
 
-  if (fresh.length) {
-    const { text, html } = render({
-      title:
-        `${groups.length} indicator${groups.length === 1 ? '' : 's'} matched ` +
-        `${fresh.length} message${fresh.length === 1 ? '' : 's'}`,
-      lede: 'Stored indicators matched live mail, reported messages or sign-in events.',
-      blocks: [
-        {
-          // Grouped, like the console output. One item per matching message made a
-          // 1,981-line email, which is a thing nobody opens twice.
-          items: groups.slice(0, 20).map(([ioc, g]) => {
-            const boxes = new Set(g.hits.map((h) => h.where));
-            return {
-              title: `${defangUrl(ioc)}  (${g.kind.toLowerCase().replace('_', ' ')})`,
-              meta:
-                `${g.hits.length} message${g.hits.length === 1 ? '' : 's'} · ` +
-                `${boxes.size} mailbox${boxes.size === 1 ? '' : 'es'} · ${g.surface}`,
-              detail: g.hits.slice(0, 3).map((h) => `${h.where}: ${h.what.slice(0, 80)}`).join('\n'),
-              severity: 'critical' as const
-            };
-          })
-        },
-        {
-          note:
-            'Nothing was deleted. This job is read-only on purpose: a sender-only sweep of a ' +
-            'compromised partner-district account would have destroyed 51 live IEP messages, ' +
-            'and that account is in the indicator list. Preview before sweeping.'
-        }
-      ],
-      cta: { label: 'Open Warden', href: s.consoleUrl },
-      baseUrl: s.consoleUrl
-    });
-    const subject = `Warden: ${groups.length} indicator${groups.length === 1 ? '' : 's'} matched ${fresh.length} message${fresh.length === 1 ? '' : 's'}`;
-    const sent = await sendMail(s.mail, await notifyRecipients(prisma), subject, text, {
-      html,
-      throttleKey: `hunt-${groups.length}-${groups[0][0]}`
-    });
-    // Do not swallow this. A hunt that finds something and cannot say so is a silent
-    // failure, and the users page already proved how long one of those goes unnoticed.
-    // 'throttled' and 'disabled' are operator choices, not faults — say so and move on.
-    if (sent.status === 'error') {
-      console.error(`notification FAILED: ${sent.error ?? 'unknown error'}`);
-    } else if (sent.status !== 'sent') {
-      console.log(`notification not sent: ${sent.status}`);
-    }
-  }
+  // Do not swallow this. A hunt that finds something and cannot say so is a silent failure. Every hit
+  // not yet emailed (WardenIocHit.notified false: this run's, and any whose email failed before) is in
+  // the email, and is marked only once sendMail returned 'sent' (src/lib/notice.ts). A failed send
+  // FAILS the run and the next run sends it again — it used to fail once and, the hits being recorded,
+  // never mention them again.
+  //
+  // A hit a person already marked Reviewed on /queue is not news: it is never mailed (it stays
+  // un-notified, harmlessly). With email switched off nothing is marked — the column means "emailed" —
+  // so unreviewed hits recorded meanwhile are in the first email after it is switched back on.
+  const mail = await sendUnnotified({
+    who: 'hunt',
+    enabled: true,
+    load: () => prisma.wardenIocHit.findMany({
+      where: { notified: false, reviewedAt: null },
+      orderBy: { ts: 'asc' },
+      take: NOTIFY_MAX,
+      select: { id: true, iocValue: true, kind: true, surface: true, mailbox: true, subject: true }
+    }),
+    build: (hits) => huntEmail(hits, s.consoleUrl),
+    send: async (m) => sendMail(s.mail, await notifyRecipients(prisma), m.subject, m.text, {
+      html: m.html,
+      throttleKey: `hunt-${Date.now()}-${m.subject}`
+    }),
+    mark: async (ids) => (await prisma.wardenIocHit.updateMany({ where: { id: { in: ids }, notified: false }, data: { notified: true } })).count,
+    what: (n) => `the email about ${n} indicator hit(s)`,
+    meanwhile: 'the hits are on the Needs a human page (/queue, Indicator hunt) meanwhile'
+  });
 
-  return `${fresh.length} new hits`;
+  const summary = `${fresh.length} new hits${mail.note}`;
+  if (mail.error) throw new Error(`${mail.error} [run: ${summary}]`);
+  return summary;
+}
+
+/** Hits per email; any more go in the next run's (each run marks only what it sent). */
+const NOTIFY_MAX = 2000;
+
+/**
+ * The team email, grouped by indicator like the console output. One item per matching message made a
+ * 1,981-line email, which is a thing nobody opens twice.
+ */
+function huntEmail(
+  hits: Array<{ iocValue: string; kind: string; surface: string; mailbox: string | null; subject: string | null }>,
+  baseUrl: string
+): Message {
+  const byIoc = new Map<string, { kind: string; surface: string; hits: typeof hits }>();
+  for (const h of hits) {
+    const g = byIoc.get(h.iocValue) ?? { kind: h.kind, surface: h.surface, hits: [] };
+    g.hits.push(h);
+    byIoc.set(h.iocValue, g);
+  }
+  const groups = [...byIoc.entries()].sort((a, b) => b[1].hits.length - a[1].hits.length);
+  const { text, html } = render({
+    title:
+      `${groups.length} indicator${groups.length === 1 ? '' : 's'} matched ` +
+      `${hits.length} message${hits.length === 1 ? '' : 's'}`,
+    lede: 'Stored indicators matched live mail, reported messages or sign-in events.',
+    blocks: [
+      {
+        items: groups.slice(0, 20).map(([ioc, g]) => {
+          const boxes = new Set(g.hits.map((h) => h.mailbox ?? '?'));
+          return {
+            title: `${defangUrl(ioc)}  (${g.kind.toLowerCase().replace('_', ' ')})`,
+            meta:
+              `${g.hits.length} message${g.hits.length === 1 ? '' : 's'} · ` +
+              `${boxes.size} mailbox${boxes.size === 1 ? '' : 'es'} · ${g.surface}`,
+            detail: g.hits.slice(0, 3).map((h) => `${h.mailbox ?? '?'}: ${(h.subject ?? '').slice(0, 80)}`).join('\n'),
+            severity: 'critical' as const
+          };
+        })
+      },
+      ...(groups.length > 20 ? [{ lines: [`…and ${groups.length - 20} more indicators — see the Needs a human page.`] }] : []),
+      {
+        note:
+          'Nothing was deleted. This job is read-only on purpose: a sender-only sweep of a ' +
+          'compromised partner-district account would have destroyed 51 live IEP messages, ' +
+          'and that account is in the indicator list. Preview before sweeping. Mark each indicator ' +
+          'reviewed on the Needs a human page once someone has looked.'
+      }
+    ],
+    cta: { label: 'Open the indicator hits', href: `${baseUrl}/queue?source=hunt` },
+    baseUrl
+  });
+  return {
+    subject: `${getBrand().productName}: ${groups.length} indicator${groups.length === 1 ? '' : 's'} matched ${hits.length} message${hits.length === 1 ? '' : 's'}`,
+    text,
+    html
+  };
 }
 
 if (process.argv[1]?.includes('hunt-iocs')) {
-  run()
+  runByHand('hunt-iocs', () => run())
     .catch((e) => { console.error(e); process.exitCode = 1; })
     .finally(() => prisma.$disconnect());
 }

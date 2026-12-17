@@ -31,7 +31,11 @@
 
 interface Entry {
   value: string;
+  /** The Warden user the secret was issued to; nobody else can read it, or burn it. */
+  owner: string;
   expiresAt: number;
+  /** Set by the first read; the entry is gone READ_GRACE_MS later. */
+  firstReadAt?: number;
 }
 
 const KEY = Symbol.for('warden.onetime');
@@ -46,36 +50,58 @@ function store(): Store {
 /** Five minutes is far longer than "read the screen" and far shorter than "walk away". */
 const TTL_MS = 5 * 60_000;
 
+/**
+ * How long a read secret stays readable by its owner (0.1.39).
+ *
+ * A server action that redirects does not hand the browser a page to fetch: Next renders the
+ * redirect target ITSELF, on the server, with the operator's cookies (`createRedirectRenderResult`
+ * in `next/dist/server/app-render/action-handler.js`), and when that pre-render cannot be used the
+ * browser loads the page again. A strictly single-read token was spent by the invisible render, and
+ * the page the admin actually saw said the password "has already been shown" — every time. Live,
+ * 2026-12-07: two resets of one account, two new passwords, neither displayed, the account's owner
+ * signed out and emailed twice.
+ *
+ * The grace window covers that second render and nothing else. What single-use protected against is
+ * a token leaked through a URL (history, Referer, an access log) — that is now covered by `owner`,
+ * which refuses the token to anyone but the user it was issued to, without consuming it.
+ */
+export const READ_GRACE_MS = 15_000;
+
 function sweepExpired(s: Store, now: number) {
-  for (const [k, v] of s) if (v.expiresAt <= now) s.delete(k);
+  for (const [k, v] of s) {
+    if (v.expiresAt <= now || (v.firstReadAt !== undefined && now - v.firstReadAt > READ_GRACE_MS)) s.delete(k);
+  }
 }
 
 /**
- * Hold a secret and return the token that retrieves it. The token is safe to put in a URL:
- * it is single-use, short-lived, and reveals nothing on its own.
+ * Hold a secret for `owner` (the signed-in Warden user's id) and return the token that retrieves
+ * it. The token is safe to put in a URL: it is short-lived, reveals nothing on its own, and is
+ * useless to anyone but its owner.
  */
-export function holdOnce(value: string): string {
+export function holdOnce(value: string, owner: string): string {
+  if (!owner) throw new Error('holdOnce: a secret must be held for a signed-in user');
   const s = store();
   const now = Date.now();
   sweepExpired(s, now);
   // 32 hex chars from the platform CSPRNG. Not a counter, not a timestamp — a token that
   // can be guessed is the same bug wearing a different hat.
   const token = crypto.randomUUID().replace(/-/g, '');
-  s.set(token, { value, expiresAt: now + TTL_MS });
+  s.set(token, { value, owner, expiresAt: now + TTL_MS });
   return token;
 }
 
 /**
- * Retrieve and destroy. Returns null for an unknown, expired, or already-read token —
- * a refresh of the page must not show the password a second time.
+ * Retrieve a secret for `owner`. Returns null for an unknown or expired token, another user's
+ * token (which is left untouched), or a token first read more than READ_GRACE_MS ago — a refresh
+ * of the page after that must not show the password a second time.
  */
-export function takeOnce(token: string | undefined | null): string | null {
-  if (!token) return null;
+export function takeOnce(token: string | undefined | null, owner: string | undefined | null): string | null {
+  if (!token || !owner) return null;
   const s = store();
   const now = Date.now();
   sweepExpired(s, now);
   const hit = s.get(token);
-  if (!hit) return null;
-  s.delete(token);
-  return hit.expiresAt > now ? hit.value : null;
+  if (!hit || hit.owner !== owner) return null;
+  if (hit.firstReadAt === undefined) hit.firstReadAt = now;
+  return hit.value;
 }

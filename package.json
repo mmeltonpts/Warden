@@ -1,6 +1,6 @@
 {
   "name": "warden",
-  "version": "0.1.25",
+  "version": "0.1.39",
   "private": true,
   "scripts": {
     "dev": "next dev -p 3006",
@@ -13,7 +13,8 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
     "seed-admin": "tsx scripts/seed-admin.ts",
-    "gam-check": "tsx scripts/gam-check.ts"
+    "gam-check": "tsx scripts/gam-check.ts",
+    "gam": "tsx scripts/gam.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.1.0",

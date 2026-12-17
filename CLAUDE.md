@@ -47,10 +47,23 @@ mailboxes.
 
 The per-sweep limits are the same class of host gate, in the same drop-in (or compose `.env`),
 and never a UI setting — a ceiling a stolen ADMIN session can raise is not a ceiling:
-`WARDEN_SWEEP_MAX_MAILBOXES` (default 500), `WARDEN_SWEEP_MAX_PER_MAILBOX` (default 50),
+`WARDEN_SWEEP_MAX_MAILBOXES` (default 500, and never above 500: the GAM launcher refuses a longer
+mailbox list, so `sweepCaps` holds a higher host value to it), `WARDEN_SWEEP_MAX_PER_MAILBOX` (default 50),
 `WARDEN_SWEEP_MAX_SCOPE_AGE_MIN` (default 60), `WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS` (unset =
 internal senders locked protected, and the staff domain they key on locked once set) and
 `WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS` (unset = the four built-in subjects cannot be removed).
+`WARDEN_ALLOW_AUTOCONTAIN` and its caps `WARDEN_AUTOCONTAIN_MAX_PER_HOUR` / `_PER_DAY` (defaults
+2 / 5) are the same class, on the SCHEDULER unit (`warden-loginscan.service.d`); one found in the
+app's own `.env` closes the gate.
+
+**A host gate in a file the app can write closes, never opens.** systemd's `EnvironmentFile=`
+overrides the drop-in and `next start` loads `.env.local`/`.env.production(.local)`, so
+`WARDEN_ALLOW_DESTRUCTIVE` or any `WARDEN_SWEEP_*` in the app directory's env files refuses every
+sweep (`host-gate.ts` / `app-env.ts`); read gates through `currentDestructiveGate()` and
+`trustedGateEnv()`, never bare `process.env`. **The file check alone is not enough** — a process
+keeps what it loaded at start, and dotenv reads forms (`NAME: value`, `prisma/.env`) a narrow
+parser misses — so on a VM a gate value in the process that the root-owned drop-ins do not set
+to exactly that value is untrusted however it got in (`hostGateDrift`).
 
 ## Operational rules, each paid for in September 2026
 
@@ -163,6 +176,20 @@ does not work in a district with 16 Amandas.
 **SPF/DKIM/DMARC passing means nothing.** Every confirmed attack came from a genuinely
 compromised, fully authenticated partner-district account.
 
+**A dormant admin is not an unused one.** An integration impersonating an admin through
+domain-wide delegation leaves no sign-in, only token-log activity, so the admin-rights audit reads
+the token log for dormant admins and shows "unknown" — never "unused" — when it cannot. The audit
+is read-only (`print`/`report` only) and alerts on every change to who holds a role.
+
+**Auto-suspend acts only on volume or a corroborated export.** 180 days of contacts exports and
+staff Takeouts were all routine; suspending on any export would have locked out ten staff. The
+data-export watch suspends a staff account only when contacts summed over a window reach the
+threshold, or an account with an open risk/grant/forward flag exports. It never acts on any
+Workspace admin, a student (so on nobody when students share the staff domain), a Warden user or a
+stale or unrecognised event. It acts only behind the host gate and caps — counted from the audit
+log before every attempt, never once per run — audits first and reads the suspension back.
+Everything else alerts.
+
 ## Detection rules
 
 **Score against the baseline as it was BEFORE the scan window.** Otherwise an intrusion
@@ -197,6 +224,54 @@ Google and both used passkeys, which cannot be relayed. Score
 wherever the handset is, and consumer ISPs geolocate to the nearest metro hub, often in the
 next state. Surface these for a phone call; never auto-remediate on them.
 
+**A location is never evidence, and never eligibility** (0.1.32). Google's region is where the sign-in's
+network comes out, and carrier gateways and VPN, cloud and phishing-kit proxies near the district land in
+the home state more than anywhere else. `homeRegions` is a label and a filter only: nothing that scores,
+scans, verifies or closes a flag reads it (`settings.test.ts` fails if the scorer, the scans or the
+verification mention it), and a region filter may only NARROW a set a person is looking at — the bulk
+close decides on its own evidence (`bulkCloseHold`), and a missing location never matches a region, home
+or away. A "dismiss this state" button was asked for and refused: in the live queue it would have closed
+Google-suspicious, relayed-MFA and earlier-FOUND flags along with the noise.
+
+**A sign-in flag asks what THAT sign-in led to** (0.1.38). An app authorized before the sign-in (no authorization in
+Google's token log from 24 hours before it on — `prior-judge.ts` PROVEN-PRIOR) or re-authorized after it only from a
+known network for the person (REAUTH-KNOWN: the district network, or a block they signed in from twice in the 30 days
+before — `known-network.ts`, the scorer's own baseline) is a receipt in the flag's record, not a finding: clean basis
+`'prior'`, which closes like `'service'` everywhere (auto-close, a verification, the bulk and backlog closes, each with
+its other gates; the auto-close and a verification once the read behind it is a day old, the bulk and backlog closes
+that day only for an app that passes on its receipt alone). **A day-old read examines nothing by itself**: the
+auto-close of `'prior'` also needs the grant monitor's cursor a day past the read and every grant row since the
+sign-in to be an authorization the record judged (`priorAutoCloseGrantHold`) — grant monitor off means `'prior'` never
+auto-closes; and a grant row passes the bulk and backlog *granted since the sign-in* gates only when it IS an event
+in the record's `authEvents` (same client, ±1 s, same IP, at or before the read; never a PROVEN-PRIOR client's row
+from T − 24 h on — `judgedGrantRow`), because Google logs token events late and a row dated before the read may be
+one the read never contained. **The flagged sign-in's
+own block, its new ASN and an address with no IP are never known**, and a read that is not complete over Google's 180
+days, does not reach 30 days before the sign-in (a sign-in the log has aged past), or came within a day of the
+sign-in, proves nothing. An account change is remediation only when the admin log pairs it with another admin's real
+reset — **never a change the report says the person made, never one from the flagged block** (IT's "change password
+at next sign-in" then the intruder setting their own is the takeover) — or the person made it from a known network
+(recovery changes: the district network only) — `account-change-judge.ts`. **A change with no IP is never
+remediation**, not even beside an admin's reset: nothing shows it did not come from the flagged network. An older FOUND entry stops counting only
+when a complete newer scan re-judged it **from the token log**, written into the scan record by a hash of the entry
+(`supersede.ts`) — **never a note marker** (notes are free text a person or a filter subject can write), and **never a
+list entry**: an app put on the allow-list or the service list does not supersede anything, because that is exactly
+the click a stolen ADMIN session would make before the auto-close (which the cool-off does not hold) takes the flag.
+Forwarding, filters, delegates, a district key and *could not check* are never re-judged. Findings are per flag, so
+each scan also judges the account's findings against the mailbox's bulk-closed flags and reopens them on a finding
+for any of them. The OAuth grant monitor is not affected: an unlisted app is still a policy matter there.
+
+**The cool-off holds only what the change affects** (0.1.38). An allow-list or service-list addition of client C
+holds, for the wait, only the flags whose scan saw C (`cooloff-scope.ts` `flagDependsOn`, fail closed: an unreadable
+or cut held list or record counts as dependent; an app the record judged PROVEN-PRIOR or REAUTH-KNOWN does not, since
+listing it is not what clears the flag), and a grant row on the account of an app classed service within the wait
+never passes the bulk and backlog closes' *granted since the sign-in* gate (`listedWithinCoolOff`). Network and
+key-watch loosenings, the GAM run ledger's mode moved down, the admin audit's ignore list, an Allow that names no client ID and any list change that cannot be read app by app stay
+GLOBAL (`allowListCoolOff().active`), and so is a wait holding more audit rows than the read takes
+(`COOL_OFF_READ_MAX`): each addition is its own scoped entry that later rows never undo, so a capped read that dropped
+one would let its app hold nothing. A stolen ADMIN session still cannot list an app and close the flags it touches in
+the same breath; it just no longer freezes every other close for a day.
+
 **`Allowing an app access to Google data` is routine OAuth consent** — 30 of 31 risky-action
 events. Only `Access sensitive Gmail action (…filters…)` mattered, and it fired exactly once,
 on the one account genuinely taken over. **The consent is not the signal; what it grants is.**
@@ -207,6 +282,26 @@ grant that can read or change mail scores like filter creation (+45, review-fram
 native mail client like Outlook legitimately holds a mail scope, so it corroborates, it
 does not flag alone). This is also why a mail-focused sweep can read clean over a real
 token takeover: the persistence is the OAuth grant, not anything in the mailbox.
+
+**What a grant can do is `src/lib/scope-classes.ts`, and nowhere else** (0.1.31). Each scope is matched
+EXACTLY (full or short form; only `admin.*` / `apps.*` by prefix) to mailRead, mailWrite, driveFull,
+contacts, admin, identity or other. Mail read or write — `gmail.readonly` and `gmail.metadata` included,
+and `script.send_mail` and the Gmail add-on scopes — and admin/cloud (`admin.*`, `apps.*`,
+`cloud-platform`, `ediscovery`) score +45; Drive and contacts are recorded and score 0 whatever
+`oauthWatch.flagClasses` says. **Mail and admin are always flagged:** that setting can only ADD Drive or
+contacts (`MANDATORY_FLAG_CLASSES`, refused in Settings and unioned in by every reader), because the flag
+auto-scan, the verification's closing scan and the R1 auto-close hold all read it. **An unknown scope is
+`other`, never sign-in:** a grant is sign-in only (`identityOnly`) when EVERY scope is a known identity
+scope — "no mail scope = benign" is the G5 bug, and an R1 auto-close on it would close a takeover.
+**A token is cumulative:** the grant monitor merges a window's authorizations of one app on one mailbox
+(union of scopes) — keeping only the latest let a Drive re-authorization hide a mail grant. **An allowed
+app NAME downgrades a grant, never suppresses it** (G3): still flagged and queued, not emailed on its
+own, and never corroboration for an automatic suspension; only a client ID allows. **One open flag per
+mailbox and app** (`repeatsOpenFlag`): a re-authorization that adds no class to a NEW/INVESTIGATING flag
+of the same client on the same mailbox is not stored or emailed — live, four admin-class service apps
+re-authorizing all day re-flagged and re-emailed every hourly run. Never dedupe against a CLOSED flag:
+a cleared app signed in again later (an attacker adding the account to the same public mail client) must
+flag again.
 
 ## Codebase rules
 
@@ -235,6 +330,18 @@ token takeover: the persistence is the OAuth grant, not anything in the mailbox.
   drain it (`child.stderr.on('data', …)`), pipe it to a file as `gam.ts` does, or pass
   `stdio: ['ignore', 'pipe', 'inherit']`. Bare `spawn(cmd, args)` pipes stderr by default,
   so omitting `stdio` is the bug.
+- **Every GAM launch goes through `src/lib/gam-exec.ts` `runGam` — the guard test enforces it**
+  (0.1.37, `src/lib/gam-launch-guard.test.ts`). `runGam` checks the path, classifies whose mail the
+  arguments act on (`gamTarget`: an argument shape it does not know is refused, never guessed),
+  writes the run's start row to the GAM run ledger BEFORE GAM starts (no record, no run), gives GAM
+  a minimal environment (never the bootstrap secrets), drains stderr, kills at the timeout and
+  writes exactly one end row. Add a GAM call through the existing wrappers (`gamRaw`, `gamRead`,
+  `captureToFiles`, …) or `runGam` itself — never `child_process`, never a new launcher library —
+  and give a new argument shape its `gam-target.ts` entry and test. Set a context
+  (`withGamContext`) at a new entry point, or its runs are recorded as *unattributed*. The ledger
+  tables are append-only: no `update`/`upsert` on `wardenGamRun`/`wardenGamRunEnd`. The key watch
+  matches every use of Warden's own key from the district network to a ledgered run, so a GAM run
+  outside `runGam` — by hand on the box included (use `npm run gam`) — shows as an unexplained use.
 - **No district data or credentials in tracked files.** This repository is public. Domains,
 addresses, IP ranges, hostnames and people's names belong in the database (entered through
 the setup wizard) or in the gitignored `private/` directory — never in code, comments,
@@ -256,6 +363,28 @@ click-tracking fragment while every visible name in it was invented.
   (role `null` in a script). Never hand-write a `notIn` list of confirmed states:
   WardenReportState has no CONFIRMED_COMPROMISE, Prisma rejects it at runtime, and a swallowed
   rejection stops the mirror without anyone being told.
+- **A bulk close is id-bound, recorded and reversible.** Every `wardenRiskFlag.updateMany` that writes
+  BENIGN or SUPPRESSED names the ids it closes in its `where` — a plain `id`, `f.id`, a string or
+  `{ in: … }`; never `not`, `notIn`, a range, `undefined` or a spread (`bulk-write-guard.test.ts` fails
+  otherwise). The ids come from a server-side preview batch, or from the rows the page rendered (posted
+  with the state each showed, re-read and re-checked on the server) — never from a view filter:
+  "Acknowledge all in this view" once closed every row in the view, shown or not. A region never picks
+  what a one-pass dismiss closes: those cards are refused on a region view. Each row's write is
+  conditional on what the operator saw, never touches CONFIRMED_COMPROMISE and sets `closeBatch`; the
+  batch keeps every id, so Reopen batch and `reopenBulkClosed` can undo it — to INVESTIGATING, never NEW
+  (auto-close and the verification email act on NEW). `closeBatch` means "closed by that batch NOW":
+  any write that moves a flag out of BENIGN (a person's verdict, a reopen, a verification ALARM) clears
+  it (the guard test checks this too). On a flag, `ownedAt` is the last owner change — Release sets it to
+  now, never null — because the bulk close holds a flag whose owner changed in the last 24 hours.
+  `createBatch` retries a code collision only outside a transaction (Postgres aborts one after a
+  unique violation): inside one, pick the code first and retry the whole transaction. The person
+  dismiss (0.1.38, `person-dismiss.ts`, ADMIN only) is the same shape: ticked rows, a preview batch,
+  a confirm view that lists every flag still carrying something, a Serializable confirm that claims
+  the batch first and skips any flag not exactly as previewed. It is a person's judgement, so it is
+  **not** held by the allow-list cool-off — it is recorded per flag and emailed to the notification
+  recipients instead; its refusals (a confirmed compromise ever, a key-watch alarm, a DENIED or
+  HIDDEN verification — or one that failed or that Warden closed ALARM or REVIEW — another person's flag, and a flag the
+  audit log shows was ever confirmed on the account) hold even for an ADMIN.
 - **An account action takes its target from the job, never the form.** `bindResponseTarget`
   reads the mailbox from the ACCOUNT_CHECK row, and `workspaceAdminRefusal(gamPath, mailbox,
   action, role)` runs before GAM — pass the real action and role. Anything that creates an
@@ -275,3 +404,25 @@ click-tracking fragment while every visible name in it was invented.
   await, and settles it with `loginAttemptFailed()` / `loginAttemptSucceeded()`. Never
   `loginLockRemainingMs()`, then an await, then `recordLoginFailure()`: 40 parallel POSTs got 40
   guesses that way.
+
+## Documentation rule
+
+**A change is not done until its documentation is.** Update the documentation in the same change as
+the code, not in a later release. If you can't explain a change in the docs, it isn't finished.
+
+- **README.md**: anything that changes install, requirements, setup, upgrade, host gates or day-to-day
+  operation, and the feature list.
+- **docs/RUNBOOK.md**: every new detector, finding or action gets a runbook entry. It says what the
+  alert means, how to tell routine from real, and what to do, step by step.
+- **In-app help**: every page, setting, finding type and button that changes something in Google says
+  what it does where the operator sees it. A setting's `help:` text says what it does, its safe default,
+  and what goes wrong if it is set badly. A finding says why it fired and what "clear" looks like. A
+  button that acts says what it changes and how to undo it. The help guide and the helper icons must
+  match the code. Stale help is worse than none. Both read one registry, `src/lib/help.ts` (settings
+  from each field's `help:`); `src/lib/help.test.ts` fails on a nav page, finding kind, state or action
+  with no entry, a settings field with no help, or district data in any help text — keep it passing.
+- **Release notes**: every version says what changed for the operator, including anything they must do
+  by hand (a host gate, a re-authorization, a migration).
+
+The public-repo rule applies here too. No district names, addresses or domains in docs or help text;
+use `example.org` and invented names.

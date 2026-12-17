@@ -65,6 +65,17 @@ enum WardenJobKind {
   VERIFY // post-sweep confirmation that nothing survived
   ACCOUNT_CHECK // per-user persistence indicators
   RULE_DRYRUN // count a proposed compliance rule against live mail
+  /// Read-only "safe to suspend?" report for one admin or service account (roadmap R3, 0.1.29):
+  /// its token log, the Admin console actions it took, its sign-ins, its current OAuth grants and
+  /// the groups it owns over adminAudit.dependencyDays, plus Warden's own settings. Never writes to
+  /// Google. The reads go in resultJson; the manual items in WardenDependencyItem.
+  ADMIN_DEPENDENCY
+  /// Read-only "how much mail could have gone out" for one external forward (roadmap R9, 0.1.31),
+  /// queued from Measure exposure on /forwarding. Counts only (GAM `print messages … countsonly`):
+  /// mail received in the window, and one count per sensitive term. The target is the
+  /// WardenForwardItem named in argsJson, never the form. Counts go in resultJson; a count that
+  /// could not be read is stored as null (UNKNOWN) and the job is INCOMPLETE, never 0.
+  FORWARD_EXPOSURE
 }
 
 enum WardenJobStatus {
@@ -108,6 +119,20 @@ model WardenJob {
   timedOut   Boolean   @default(false)
   summary    String?
   logPath    String?
+  /// A structured result, for the job kinds whose page renders one (ADMIN_DEPENDENCY: every read
+  /// with its outcome, src/lib/admin-dependency.ts). Null for the others, and for a job that failed
+  /// before it stored one — which the page shows as UNKNOWN, never as an empty result.
+  resultJson String?
+
+  /// The "needs a human" queue (0.1.30, src/lib/open-work.ts). A job that ended INCOMPLETE or ERROR (a
+  /// partial sweep, an inconclusive verify), a verify that found survivors, or a dependency check with
+  /// manual items still open is on /queue until a person records what they did (handledAt/By/Note, on the
+  /// job page). `owner` is who took it from the queue ("Take it"); a "system:" owner is not a person.
+  owner       String?
+  ownedAt     DateTime?
+  handledAt   DateTime?
+  handledBy   String?
+  handledNote String?
 
   // A SWEEP spawns its VERIFY. Verification is part of the operation, not optional.
   parentId String?
@@ -117,10 +142,34 @@ model WardenJob {
   findings WardenFinding[]
   incident WardenIncident? @relation(fields: [incidentId], references: [id])
 
+  dependencyItems WardenDependencyItem[]
+
   incidentId String?
 
   @@index([status])
   @@index([incidentId])
+}
+
+/// One manual item on an ADMIN_DEPENDENCY job: a place an account can be depended on that no API
+/// shows (a SAML / auto-provisioning authoriser, Alert Center and rule recipients, on-prem sync
+/// tools, a third-party app's API user, mail sent as the account by a script or device). The
+/// operator records what they found: `clear` (checked, not used there) or `used` (it is), with who
+/// and when. A missing row is `open`. Every change is a conditional write on the state the page
+/// showed (updateMany where state = from), and audited. The verdict is CLEAR only when every item
+/// is `clear`.
+model WardenDependencyItem {
+  id        String    @id @default(cuid())
+  jobId     String
+  job       WardenJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  /// A key of MANUAL_ITEMS in src/lib/admin-dependency.ts.
+  item      String
+  /// open | clear | used
+  state     String    @default("open")
+  checkedBy String?
+  checkedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@unique([jobId, item])
 }
 
 model WardenFinding {
@@ -279,10 +328,140 @@ model WardenRiskFlag {
   reviewedBy String?
   reviewedAt DateTime?
   createdAt  DateTime        @default(now())
+  /// Flag auto-scan outcome (src/lib/flag-close.ts AutoScanResult): null = not yet scanned by 0.1.28+,
+  /// CLEAN, FOUND, RETRY (incomplete, will retry), UNCHECKED (could not check — needs a person) or HELD
+  /// (complete, nothing found, but an allow-listed mail app can read the mailbox — never auto-closed).
+  scanResult   String?
+  /// Auto-scan attempts made on this flag; an incomplete scan retries until AUTO_SCAN_MAX_ATTEMPTS.
+  scanAttempts Int             @default(0)
+  /// Who is working it, from the /queue "Take it" button (or Investigate). A "system:" owner
+  /// ("system:flagscan", "system:verify") moved it but is not a person: the queue shows it as unowned.
+  owner        String?
+  ownedAt      DateTime?
+  /// The WardenBulkBatch.id (not its B-xxxx code) that closed this flag as BENIGN in the evidence-gated
+  /// "close scanned flags" action (0.1.32, src/lib/bulk-close.ts). Null for a flag closed one by one or
+  /// by auto-close. Kept on reopen so the batch's history stays readable; retention keeps a bulk-closed
+  /// flag at least BULK_CLOSED_MIN_RETENTION_DAYS (180) after reviewedAt.
+  closeBatch     String?
+  /// When the account scan whose result is in scanResult ran (0.1.32). Null = scanned before 0.1.32 or
+  /// never. Bulk close needs scannedAt > ts and fresh within Settings bulkClose.scanFreshDays.
+  scannedAt      DateTime?
+  /// What that scan read: 2 = also the account-change (user_accounts) and token-authorization history
+  /// over [scanWindowFrom, scannedAt] (0.1.32). Null = an older scan. Bulk close needs >= 2.
+  scanVersion    Int?
+  /// The start of the history window the v2 scan read (the oldest open flag's ts on the mailbox). Bulk
+  /// close needs scanWindowFrom <= ts, so the history covered the sign-in itself.
+  scanWindowFrom DateTime?
+  /// The netblock owner and class (src/lib/rdap.ts NetVerdict) the scorer used when scripts/scan-logins.ts
+  /// raised the flag (0.1.32): stored once, never looked up again at render time (the RDAP cache can
+  /// drift). Null on a flag raised before 0.1.32 — the queue then labels a later RDAP-cache lookup
+  /// "(looked up later)".
+  netOrg         String?
+  /// The NetVerdict klass: anonymizer | residential | unknown; null when RDAP had no answer.
+  netClass       String?
+  /// 0.1.35 (scan version 3, src/lib/scan-record.ts ScanRecord, JSON): what the latest auto-scan read, whether
+  /// every read completed, this flag's history window (and whether the 180-day limit clamped it) and every
+  /// finding — kind, client IDs, source (tokens | history | account) — never cut. Written on every result.
+  /// Null = no version-3 scan yet (no backfill from notes). Read with parseScanRecord (strict, fail closed).
+  scanFindings      String?
+  /// 0.1.35 (HeldAppsRecord, JSON): every client-ID-allow-listed app that scan saw — class at scan time
+  /// (service | public), source (tokens = holds a token now; history = authorized in the window), first and
+  /// last authorization, count, networks (receipts only). Never cut: over the cap it says `truncated` and
+  /// proves nothing.
+  heldApps          String?
+  /// 0.1.35 (JSON string[] of normalised client IDs): every client ID any version-3 scan of this flag saw held
+  /// or found. Only grows, so a revoked token still counts (panel rule C6).
+  heldEverClientIds String?
+  /// 0.1.35: why a CLEAN result is clean: 'none' (no allow-listed app), 'service' or 'prior' (the C6 timing
+  /// test — never auto-closes). Null for every other result and for scans before 0.1.35.
+  cleanBasis        String?
+  /// 0.1.35 (panel rules C2, C5): a fresh re-check of this FOUND or HELD flag was asked for (an allow-list
+  /// change, or the ADMIN catch-up button), and why. The re-check tier reads these; nothing else changes.
+  /// rescanRequestedAt is cleared when the re-check is done (or dropped); rescanReason and rescanAuditId stay as
+  /// the record of the last request.
+  rescanRequestedAt DateTime?
+  rescanReason      String?
+  /// 0.1.35: the WardenAudit.id of the action that asked for that re-check (src/lib/recheck.ts queueRechecks).
+  rescanAuditId     String?
+  /// 0.1.35: re-check attempts that did not complete (src/lib/recheck.ts RECHECK_MAX_ATTEMPTS, then the request is
+  /// dropped with a note). Kept apart from scanAttempts, which counts the attempts behind scanResult. Every request
+  /// writes 0; null = never asked (read as 0).
+  rescanAttempts    Int?
 
   @@unique([mailbox, ts])
   @@index([state, score])
   @@index([mailbox])
+  @@index([closeBatch])
+  @@index([rescanRequestedAt])
+}
+
+/// One preview-then-confirm bulk action on sign-in risk flags (0.1.32): the evidence-gated "close scanned
+/// novelty-only flags" (kind 'risk-novelty-scan'), the tightened "Acknowledge all in this view"
+/// ('risk-ack-view') and the students card ('risk-students'). The preview writes the batch and one
+/// WardenBulkBatchItem per flag it would touch, with the state the operator saw; the confirm posts only
+/// the code and re-checks every item inside a Serializable transaction, closing a row only when it is
+/// still exactly as previewed. Never pruned: this is the record of what was closed without a person
+/// reading each flag, and how to undo it (Reopen batch).
+model WardenBulkBatch {
+  id               String                @id @default(cuid())
+  /// Short human code shown and typed by operators, e.g. B-7Q2K.
+  code             String                @unique
+  /// 'risk-novelty-scan' | 'risk-ack-view' | 'risk-students' | 'risk-backlog' (0.1.34, the one-time,
+  /// admin-accepted backlog close: src/lib/backlog-close.ts) | 'risk-person' (0.1.34, the per-person
+  /// review card: src/lib/person-review.ts) | 'risk-person-dismiss' (0.1.38, an ADMIN's "Close selected as
+  /// benign" on Sign-in risk: src/lib/person-dismiss.ts; comment only, no migration)
+  kind             String
+  /// The eligibility rule the preview applied, e.g. 'novelty-scan@1'.
+  ruleVersion      String
+  operator         String
+  /// JSON: the view filter (who, regions, state, …). Region only ever NARROWS a batch.
+  filter           String
+  /// JSON: the settings the rule read (autoCloseMaxScore, minAgeDays, scanFreshDays, homeRegions, …).
+  settingsSnapshot String?
+  /// JSON: flags held for a person, counted by first holding reason.
+  heldCounts       String?
+  /// The operator's required reason, written at confirm.
+  note             String?
+  previewCount     Int
+  resultCount      Int?
+  previewedAt      DateTime              @default(now())
+  /// previewedAt + 15 minutes: a confirm after this is refused (preview again).
+  expiresAt        DateTime
+  confirmedAt      DateTime?
+  reopenedAt       DateTime?
+  reopenedBy       String?
+  /// JSON string[]: the flag ids drawn server-side for the second-look spot-check after commit.
+  spotCheck        String?
+  spotCheckedBy    String?
+  spotCheckedAt    DateTime?
+  spotCheckNote    String?
+  /// An ADMIN recorded "no second person available" instead of a spot-check (audited).
+  spotCheckWaived  Boolean               @default(false)
+  items            WardenBulkBatchItem[]
+}
+
+/// One flag in a WardenBulkBatch, with the state the preview showed. The confirm writes only where the
+/// flag still has exactly this state/owner/ownedAt/scanAttempts/scannedAt (and, for the backlog close,
+/// scanResult); `closed` records whether it did.
+model WardenBulkBatchItem {
+  id               String          @id @default(cuid())
+  batchId          String
+  batch            WardenBulkBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  flagId           String
+  mailbox          String
+  seenState        String
+  seenOwner        String?
+  seenOwnedAt      DateTime?
+  seenScanAttempts Int
+  seenScannedAt    DateTime?
+  /// 0.1.34: the flag's scanResult when the backlog close previewed it (CLEAN, HELD or FOUND), or when the
+  /// per-person review card showed it (any result, NULL for never scanned); the write is conditional on
+  /// exactly this result. NULL on every other kind of batch.
+  seenScanResult   String?
+  closed           Boolean         @default(false)
+
+  @@index([batchId])
+  @@index([flagId])
 }
 
 /// Bookkeeping for the 6-hourly scheduled scan.
@@ -314,7 +493,25 @@ model WardenGrantFlag {
   appName    String
   clientId   String
   clientType String?
-  scopes     String // JSON string[] — the mail-capable scopes
+  /// JSON string[]: every scope the grant carries (0.1.31). Rows from before 0.1.31 hold only the
+  /// mail-capable scopes, which is all that version kept.
+  scopes     String
+  /// JSON ScopeClass[] (src/lib/scope-classes.ts), e.g. ["mailRead","mailWrite"]. NULL = recorded before
+  /// 0.1.31 and its stored scopes could not be classified: shown as "not classified (before 0.1.31)".
+  classes    String?
+  /// No class of the grant is in oauthWatch.flagClasses (by default a Drive- or contacts-only grant): kept
+  /// for measurement and shown apart on /grants, never on the needs-a-human queue, never emailed, never an
+  /// "open grant flag" to another detector (0.1.31).
+  recordOnly Boolean         @default(false)
+  /// 0.1.34 (panel rule C1): the client ID was on oauthWatch.allowClientIds and not classed service when
+  /// recorded. Always recordOnly too: never on the queue, never emailed, never an open grant flag to another
+  /// detector; shown only on /grants' Listed apps tab, and not changed from the page. It counts for the bulk
+  /// close's "a grant since the sign-in" gate and reopens the mailbox's bulk-closed flags. Before 0.1.34 such
+  /// authorizations were not stored at all, so existing rows stay false (no backfill).
+  listed     Boolean         @default(false)
+  /// The allow-list NAME pattern the app's name matched while its client ID is not allow-listed (review
+  /// G3): still flagged, but not emailed on its own. NULL = no name match.
+  nameMatch  String?
   ip         String?
   fanOut     Int             @default(1)
   reasons    String // JSON string[], shown verbatim
@@ -323,10 +520,148 @@ model WardenGrantFlag {
   reviewedBy String?
   reviewedAt DateTime?
   createdAt  DateTime        @default(now())
+  /// Set only once the grant-watch email naming this flag was SENT (0.1.30). Every NEW flag without it
+  /// is in the next run's email, so a relay outage delays the alert instead of losing it. Rows from
+  /// before 0.1.30 were backfilled to createdAt, so the upgrade does not re-send history.
+  notifiedAt DateTime?
+  owner      String?
+  ownedAt    DateTime?
+  /// 0.1.36 (key watch, scripts/scan-keys.ts): why an authorization by a DISTRICT KEY (Warden's own GAM keys, read
+  /// from its key file, or Settings → Key watch → district client IDs) is an alarm — 'off-network' (its IP is outside
+  /// the district's egress prefixes) or 'no-ip' (the token log gave no IP). NULL on every other row. A string reason,
+  /// so a later release can add one ('outside-run') without changing what the column means. A row with it is an
+  /// ordinary open grant flag (recordOnly false, listed false, emailed as an ALARM) and no gate ever passes over it
+  /// because of its client's class — only once a person closed it Benign AND its address is inside the district
+  /// network as it is now (key-watch.ts keyAlarmPassesOver).
+  keyAlarm   String?
 
   @@unique([mailbox, clientId, ts])
   @@index([state, ts])
   @@index([mailbox])
+  @@index([recordOnly, state])
+  @@index([listed, ts])
+  @@index([keyAlarm, state])
+}
+
+/// 0.1.36: the trace of an app Warden does not flag — a district SERVICE app (oauthWatch.serviceClientIds, written by
+/// the OAuth grant watch) or a DISTRICT KEY used from the district network (written by the key watch). One row per
+/// (client, mailbox, UTC day): the first and last authorization that day, how many ("at least" — a run re-reads the
+/// 3 hours before the last one, and an event Google logs after a later one was counted is not added), the scopes and
+/// IPs seen. Never a flag: never on the queue, never held against a sign-in flag, never a gate for any close, never
+/// reopens anything. Shown on the OAuth grants page's District apps tab. Pruned after retention.grantTraceDays.
+model WardenGrantTrace {
+  id         String    @id @default(cuid())
+  /// As the token log wrote it.
+  clientId   String
+  /// actor.email, lower-case.
+  mailbox    String
+  /// UTC midnight of the authorizations.
+  day        DateTime
+  firstTs    DateTime
+  lastTs     DateTime
+  /// At least this many authorizations that day.
+  uses       Int       @default(1)
+  appName    String
+  clientType String?
+  /// JSON string[]: the union of the scopes seen that day.
+  scopes     String
+  /// JSON ScopeClass[] of that union (src/lib/scope-classes.ts).
+  classes    String?
+  /// JSON string[]: the distinct IPs seen that day (at most 20).
+  ips        String?
+  lastIp     String?
+  /// 'service' (a service-class app, by the OAuth grant watch) | 'district-key' (by the key watch).
+  kind       String
+  /// District keys: every authorization of the row was checked against the egress prefixes. False when the egress
+  /// check was unavailable for any of them (and always for 'service').
+  checked    Boolean   @default(false)
+  /// Always 0 when written: an off-network authorization is a keyAlarm grant flag, never a trace. Kept for the
+  /// shape a later release (the GAM run ledger) needs.
+  offNetwork Int       @default(0)
+  /// 0.1.37: district-key rows of Warden's own SERVICE ACCOUNT — how many of the day's on-network authorizations no
+  /// GAM run in the ledger explains (WardenGamRun; the reconcile in the key watch). 0 on every other row.
+  unledgered Int       @default(0)
+  /// The client was on keyWatch.alertOnUseClientIds when the row was written: emailed once per row, and again
+  /// when the row gains a new IP.
+  alert      Boolean   @default(false)
+  notifiedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([clientId, mailbox, day])
+  @@index([day])
+  @@index([mailbox, lastTs])
+  @@index([clientId, lastTs])
+  @@index([alert, notifiedAt])
+}
+
+/// 0.1.37: the GAM run ledger — one START row per GAM process Warden launches, written BEFORE the process starts
+/// (src/lib/gam-exec.ts runGam: a start row that cannot be written means GAM never runs). How it ended is a separate
+/// WardenGamRunEnd row, so both tables are INSERT-only: no code path updates or upserts either (gam-launch-guard.test.ts),
+/// and root may lock them to INSERT/SELECT/DELETE like the audit table (RUNBOOK). Rows are deleted only by the retention
+/// prune (retention.gamRunDays). The key watch matches each authorization of Warden's own service account to a run
+/// whose target covers that mailbox at that time; one no run explains is an unledgered use. A tripwire, not a vault:
+/// code running as the warden user can write rows too.
+model WardenGamRun {
+  id              String           @id @default(cuid())
+  /// The database's clock at insert (the reconcile's time).
+  startedAt       DateTime         @default(dbgenerated("now()")) @db.Timestamptz(3)
+  /// The launching process's own clock at insert, kept for clock-skew diagnosis.
+  clientStartedAt DateTime
+  /// os.hostname() of the launching process.
+  host            String
+  pid             Int
+  /// When the launching process started (its uptime subtracted from its clock).
+  procStartedAt   DateTime
+  /// 'web' | 'worker' | 'scheduler' | 'cli' (src/lib/gam-context.ts).
+  role            String
+  /// The tick job key, job kind, action or script; 'unattributed' for a launch with no context.
+  caller          String
+  jobId           String?
+  jobKind         String?
+  operator        String?
+  /// JSON string[]: the GAM argv — each string cut to 2,000 characters, the whole to 16 KB (argsTruncated).
+  args            String
+  argsTruncated   Boolean          @default(false)
+  /// 'NONE' | 'ONE' | 'LIST' | 'DOMAIN' | 'ADMIN' | 'SA' (src/lib/gam-target.ts).
+  targetKind      String
+  /// DOMAIN only, lower-case.
+  targetDomain    String?
+  /// ONE / LIST: the mailboxes GAM delegated as, lower-case, the full list (at most 500).
+  targetMailboxes String[]
+  /// The user a Directory call acts on (info/update user, show tokens, signout), lower-case.
+  directoryTarget String?
+  /// 'dwd' | 'admin-oauth' | 'sa' | 'none'.
+  apiClass        String
+  mutating        Boolean
+  /// The kill timer the run was given (milliseconds, 1,000–7,200,000).
+  timeoutMs       Int
+  end             WardenGamRunEnd?
+
+  @@index([startedAt])
+  @@index([apiClass, startedAt])
+  @@index([jobId])
+}
+
+/// 0.1.37: how a ledgered GAM run ended — exactly one row per run, from whichever of the process's 'close' and 'error'
+/// came first, or (abandoned) from the sweep for a run whose process died without either (src/lib/gam-ledger.ts). The
+/// unique runId makes a race between the two harmless.
+model WardenGamRunEnd {
+  runId      String       @id
+  run        WardenGamRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  endedAt    DateTime
+  /// The exit code; null when killed by a signal, abandoned, or never started.
+  code       Int?
+  signal     String?
+  timedOut   Boolean      @default(false)
+  /// stdout passed the caller's cap: GAM was stopped and the output not read.
+  tooLarge   Boolean      @default(false)
+  /// The spawn failed (ENOENT, EACCES), at most 300 characters.
+  spawnError String?
+  /// No end was seen: written by the sweep timeoutMs + 10 minutes after the start.
+  abandoned  Boolean      @default(false)
+
+  @@index([endedAt])
 }
 
 enum WardenPersistKind {
@@ -354,10 +689,143 @@ model WardenForwardItem {
   notes      String?
   reviewedBy String?
   reviewedAt DateTime?
+  /// Set when an operator removed this item from Google with the Remove button on /forwarding and
+  /// a live read-back confirmed it gone (or a live read showed it already gone). Kept when the item
+  /// comes back, so "came back after Warden removed it" can be told from a forward the user re-added
+  /// on their own (lastSeen later than remediatedAt).
+  remediatedAt DateTime?
+  remediatedBy String?
+  /// /queue "Take it" (0.1.30). The digest email's retry is the forwardwatch_notice_pending row, not a column.
+  owner        String?
+  ownedAt      DateTime?
+  /// Where the destination is (0.1.31, src/lib/forwarding-watch.ts classifyDestination): internal |
+  /// partner | personal | other. Set by the forwarding watch on every pass, because the partner and
+  /// personal-provider lists are settings that can change. NULL = not classified yet (a row from
+  /// before 0.1.31, until the next scan), shown as "not classified yet" and raised from `external`.
+  destClass    String?
 
   @@unique([mailbox, kind, target])
   @@index([active, external])
   @@index([state, external])
+}
+
+/// One contacts export/print or Google Takeout event read by the data-export watch
+/// (scripts/scan-exports.ts), with what Warden decided about it. `uid` is stable across runs
+/// (source|name|uniqueQualifier|mailbox|time), so an event is decided — and acted on — once.
+/// decision: ignore | alert | suspend (decided, outcome not yet recorded) | would_suspend (gate,
+/// cap or alert-only mode) | refused (a Workspace admin, or not a staff account) | failed |
+/// suspended (read back as suspended).
+model WardenExportEvent {
+  id        String   @id @default(cuid())
+  uid       String   @unique
+  source    String // contacts | takeout
+  name      String // export_contacts, print_contacts, STARTED_USER_TAKEOUT, ...
+  mailbox   String
+  actor     String?
+  at        DateTime
+  count     Int? //  CONTACTS_COUNT
+  products  String? // Takeout products, comma-separated
+  ip        String?
+  decision  String
+  reason    String?
+  reviewed  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  /// /queue "Take it" (0.1.30).
+  owner     String?
+  ownedAt   DateTime?
+
+  @@index([mailbox, at])
+  @@index([at])
+}
+
+/// One run of the admin-rights audit (scripts/scan-admins.ts): every role assignment, every role
+/// with its privileges, the admins' Directory facts and the per-principal inventory, as JSON in the
+/// shapes of src/lib/admin-audit.ts. The newest `ok` snapshot is the baseline the next run diffs
+/// against; a failed run is stored too (ok false, `detail` says why, no data) so the history shows
+/// it — and is never used as a baseline. `changes` is the CHANGE findings this run found against
+/// `baselineId`, for the page's history.
+model WardenAdminSnapshot {
+  id          String   @id @default(cuid())
+  takenAt     DateTime @default(now())
+  ok          Boolean
+  assignments String? // JSON AdminAssignment[]
+  roles       String? // JSON AdminRole[]
+  users       String? // JSON UserFacts[]
+  inventory   String? // JSON InventoryRow[]
+  changes     String? // JSON FindingDraft[]
+  baselineId  String?
+  detail      String?
+
+  @@index([ok, takenAt])
+  @@index([takenAt])
+}
+
+/// A finding of the admin-rights audit. `key` is stable (src/lib/admin-audit.ts), so a standing
+/// condition is one row however many runs see it: `lastSeen` moves, it is emailed once, and
+/// `resolvedAt` is set when a run no longer finds it (a later recurrence reopens it as new). A
+/// CHANGE finding (a role assigned, a new super admin, …) is an event and is never auto-resolved.
+/// `reviewed` records that a person looked; it changes nothing in Google. `notifiedAt` is set only
+/// once the digest naming it was SENT: every open finding without it is in the next digest (changes
+/// always, standing ones when notify is on), so a run that fails between recording a finding and
+/// emailing it never loses the alert. A finding that clears and comes back is un-notified again.
+model WardenAdminFinding {
+  id         String    @id @default(cuid())
+  key        String    @unique
+  kind       String
+  severity   String // critical | high | medium | low
+  principal  String
+  detail     String
+  firstSeen  DateTime  @default(now())
+  lastSeen   DateTime  @default(now())
+  resolvedAt DateTime?
+  reviewed   Boolean   @default(false)
+  reviewedBy String?
+  reviewedAt DateTime?
+  notifiedAt DateTime?
+  /// /queue "Take it" (0.1.30).
+  owner      String?
+  ownedAt    DateTime?
+
+  @@index([resolvedAt, reviewed])
+  @@index([lastSeen])
+}
+
+/// One event the admin activity watch kept (scripts/scan-adminlog.ts, src/lib/admin-log.ts): an Admin
+/// console audit-log event, a user-initiated account change (user_accounts) or a break-glass sign-in
+/// (login) that classified critical, high or unknown. Routine (info) events are counted in the run's
+/// summary and never stored. `key` is stable across runs (source|time|uniqueQualifier|name|parameter
+/// fingerprint), so the overlapping re-read never stores an event twice. `notify`: pending (to be
+/// emailed — retried every run until it is sent) | sent | none (not emailed by policy: a high event
+/// with adminLog.notifyHigh off) | off (it was due, but email or high-severity email was switched off,
+/// or a person reviewed it first). `notifiedAt` is set only when its email was SENT. `reviewedAt/By`
+/// record that a person looked; that changes nothing in Google.
+model WardenAdminEvent {
+  id          String    @id @default(cuid())
+  key         String    @unique
+  source      String // admin | user_accounts | login
+  severity    String // critical | high | unknown
+  name        String
+  type        String?
+  actor       String
+  target      String?
+  ip          String?
+  /// The event's own parameters as a JSON object, bounded (src/lib/admin-log.ts boundParams).
+  params      String?
+  reason      String
+  eventTime   DateTime
+  createdAt   DateTime  @default(now())
+  notify      String // pending | sent | none | off
+  notifiedAt  DateTime?
+  notifyError String?
+  reviewedAt  DateTime?
+  reviewedBy  String?
+  /// /queue "Take it" (0.1.30).
+  owner       String?
+  ownedAt     DateTime?
+
+  @@index([eventTime])
+  @@index([notify])
+  @@index([reviewedAt, severity])
 }
 
 // ─── staff phish reports ─────────────────────────────────────────────────────
@@ -593,6 +1061,28 @@ model WardenScheduleState {
   /// Set when a run starts, cleared when it ends. Used to break a stuck lock.
   startedAt  DateTime?
   runCount   Int      @default(0)
+  /// Run on the next tick whatever the interval says (src/lib/schedule-lock.ts markJobDue). The admin
+  /// activity watch sets it on the admin-rights audit after a role event; the claim clears it.
+  dueAt      DateTime?
+  /// Failed runs in a row; 0 after a success (releaseSchedule). The watchdog emails at
+  /// health.failStreakAlert. Rows whose key starts with "_" are not jobs: `_tick` is the scheduler's
+  /// own heartbeat (start and end of every pass), `_watchdog` the watchdog's last pass, `_ping` the
+  /// last outside-heartbeat ping (src/lib/schedule.ts).
+  failStreak    Int       @default(0)
+  /// The end of the last run that succeeded.
+  lastSuccessAt DateTime?
+  /// The end of the last run that FAILED (releaseSchedule).
+  lastFailAt    DateTime?
+  /// Set (by the scheduler's release) when failStreak reached health.failStreakAlert; cleared only by a
+  /// success at least health.failClearMinutes after lastFailAt. While set the job is "failing" for the
+  /// watchdog and the outside heartbeat, so a job that fails on and off is reported once — not as a
+  /// "keeps failing" / "cleared" pair every time a streak starts again.
+  failingSince  DateTime?
+  /// The watchdog condition last emailed as STARTED for this row ('tick-stale', 'tick-hung', 'stuck',
+  /// 'overdue', 'failing'), and when. Set only after the email went; cleared only after the
+  /// "cleared" email went — so a restart, a second instance or a failed send never repeats or loses one.
+  alertedAt     DateTime?
+  alertKind     String?
 }
 
 /// Bulk indicators from public feeds — URLhaus, ThreatFox, OpenPhish, PhishTank.
@@ -634,12 +1124,20 @@ model WardenIocHit {
   mailbox   String?
   detail    String?
   reportId  String?
+  /// The hunt's team email naming this hit was SENT (0.1.30: set only after sendMail returns 'sent';
+  /// every hit without it is in the next run's email). Rows from before 0.1.30 were backfilled true.
   notified  Boolean  @default(false)
   ts        DateTime @default(now())
+  /// A person looked at it (the /queue "Reviewed" button, 0.1.30). Until then it is open work.
+  reviewedAt DateTime?
+  reviewedBy String?
+  owner      String?
+  ownedAt    DateTime?
 
   @@index([ts])
   @@index([iocValue])
   @@index([notified])
+  @@index([reviewedAt])
 }
 
 /// A message held in admin quarantine, read from the Gmail delivery log.
@@ -785,6 +1283,13 @@ model WardenSignInVerify {
   handledAt    DateTime?
   handledBy    String?
   handledNote  String?
+  /// The verdict when it closed (src/lib/verify.ts verifyVerdict): ALARM | REVIEW | CLEAR (0.1.30). Null
+  /// while waiting, and on rows closed before 0.1.30 whose verdict the audit log did not record. An
+  /// ALARM or REVIEW nobody has marked handled is on /queue.
+  outcome      String?
+  /// /queue "Take it" (0.1.30).
+  owner        String?
+  ownedAt      DateTime?
 
   @@index([state, sentAt])
   @@index([mailbox])

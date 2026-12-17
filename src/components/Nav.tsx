@@ -3,29 +3,42 @@
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import {
-  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward, Bot, ArrowUpCircle, Gavel, LockKeyhole
+  ShieldAlert, Search, ListChecks, UserSearch, ScrollText, Settings, LogOut, Users, Inbox, GraduationCap, Siren, ShieldBan, Laptop, MailCheck, KeyRound, Forward, Bot, ArrowUpCircle, Gavel, LockKeyhole, Download, UserCog, CircleHelp, Activity, ListTodo, ShieldCheck, FileBadge, Terminal
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { NAV_ITEMS, type NavHref } from '@/lib/nav';
 
-const ITEMS = [
-  { href: '/risk', label: 'Risk', icon: ShieldAlert, min: 'ANALYST' },
-  { href: '/reports', label: 'Reports', icon: Inbox, min: 'ANALYST' },
-  { href: '/alerts', label: 'Alerts', icon: Siren, min: 'ANALYST' },
-  { href: '/edr', label: 'Endpoints', icon: Laptop, min: 'RESPONDER' },
-  { href: '/grants', label: 'OAuth grants', icon: KeyRound, min: 'ANALYST' },
-  { href: '/forwarding', label: 'Forwarding', icon: Forward, min: 'ANALYST' },
-  { href: '/rules', label: 'Rules', icon: Gavel, min: 'ADMIN' },
-  { href: '/verify', label: 'Verify', icon: MailCheck, min: 'RESPONDER' },
-  { href: '/quarantine', label: 'Quarantine', icon: ShieldBan, min: 'ADMIN' },
-  { href: '/assistant', label: 'Assistant', icon: Bot, min: 'ADMIN' },
-  { href: '/scope', label: 'Scope', icon: Search, min: 'ANALYST' },
-  { href: '/jobs', label: 'Jobs', icon: ListChecks, min: 'ANALYST' },
-  { href: '/accounts', label: 'Accounts', icon: UserSearch, min: 'ANALYST' },
-  { href: '/audit', label: 'Audit', icon: ScrollText, min: 'ANALYST' },
-  { href: '/knowbe4', label: 'KnowBe4', icon: GraduationCap, min: 'ANALYST' },
-  { href: '/users', label: 'Users', icon: Users, min: 'ADMIN' },
-  { href: '/updates', label: 'Updates', icon: ArrowUpCircle, min: 'ADMIN' },
-  { href: '/settings', label: 'Settings', icon: Settings, min: 'ADMIN' }
-] as const;
+/** The icon for each nav page. The list itself is src/lib/nav.ts, which the help guide and its test read too. */
+const ICONS: Record<NavHref, LucideIcon> = {
+  '/queue': ListTodo,
+  '/risk': ShieldAlert,
+  '/reports': Inbox,
+  '/alerts': Siren,
+  '/edr': Laptop,
+  '/grants': KeyRound,
+  '/forwarding': Forward,
+  '/exports': Download,
+  '/admins': UserCog,
+  '/admin-activity': Activity,
+  '/rules': Gavel,
+  '/verify': MailCheck,
+  '/quarantine': ShieldBan,
+  '/assistant': Bot,
+  '/scope': Search,
+  '/jobs': ListChecks,
+  '/accounts': UserSearch,
+  '/audit': ScrollText,
+  '/knowbe4': GraduationCap,
+  '/users': Users,
+  '/updates': ArrowUpCircle,
+  '/posture': ShieldCheck,
+  '/gam-runs': Terminal,
+  '/settings': Settings,
+  '/trust': FileBadge,
+  '/help': CircleHelp
+};
+
+const ITEMS = NAV_ITEMS.map((i) => ({ ...i, icon: ICONS[i.href] }));
 
 const RANK: Record<string, number> = { ANALYST: 1, RESPONDER: 2, ADMIN: 3 };
 
@@ -33,6 +46,8 @@ export function Nav({
   role,
   displayName,
   counts,
+  levels,
+  unreadable = false,
   brandName = 'Warden',
   tagline = 'incident response',
   restricted = false
@@ -41,6 +56,10 @@ export function Nav({
   displayName: string;
   /** Open-item counts per href, so a queue filling up is visible from any page. */
   counts?: Record<string, number>;
+  /** Age of the oldest open item per href: amber past its SLA, red past twice it (src/lib/open-work.ts navLevels). */
+  levels?: Record<string, 'amber' | 'red'>;
+  /** A source of the needs-a-human queue could not be read (the /queue badge is red). */
+  unreadable?: boolean;
   /** Product name and tagline, set in Settings → Branding so a district can rebrand the console. */
   brandName?: string;
   tagline?: string;
@@ -65,6 +84,8 @@ export function Nav({
         {ITEMS.filter((i) => !restricted && RANK[role] >= RANK[i.min]).map(({ href, label, icon: Icon }) => {
           const active = pathname === href || pathname.startsWith(href + '/');
           const n = counts?.[href] ?? 0;
+          // Amber: an item behind this page has waited past its SLA; red: past twice it (src/lib/open-work.ts).
+          const lvl = levels?.[href];
           return (
             <Link
               key={href}
@@ -76,7 +97,22 @@ export function Nav({
             >
               <Icon size={16} />
               <span className="flex-1">{label}</span>
-              {n > 0 && <span className="pill pill-muted text-xs">{n}</span>}
+              {(n > 0 || lvl) && (
+                <span
+                  className={`pill ${lvl === 'red' ? 'pill-critical' : lvl === 'amber' ? 'pill-high' : 'pill-muted'} text-xs`}
+                  title={
+                    lvl === 'red'
+                      ? unreadable && href === '/queue'
+                        ? 'Some open work could not be read — see the Needs a human page'
+                        : 'Something here has waited more than twice its time limit (Settings → Open work)'
+                      : lvl === 'amber'
+                        ? 'Something here has waited longer than its time limit (Settings → Open work)'
+                        : undefined
+                  }
+                >
+                  {n > 0 ? n : '!'}
+                </span>
+              )}
             </Link>
           );
         })}

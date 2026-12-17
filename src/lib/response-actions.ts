@@ -6,7 +6,10 @@
  * Pure registry + argument builder, kept apart from the GAM runner and the UI so the mapping
  * from an action name to an exact GAM command is one small, tested thing. Every one of these
  * locks a real person out of, or changes, their account, so the UI requires typing the
- * mailbox to confirm and every run is audited. None of them is ever automatic.
+ * mailbox to confirm and every run is audited. None of them is automatic, with one exception:
+ * the data-export watch (scripts/scan-exports.ts) may sign out and suspend a STAFF account on its
+ * own — only behind the host gate WARDEN_ALLOW_AUTOCONTAIN=1 and its caps, and never an admin
+ * (`autoContainRefusal`).
  */
 export type ResponseAction = 'signout' | 'deprovision' | 'reset' | 'suspend' | 'unsuspend';
 
@@ -393,6 +396,35 @@ export function adminCheckRefusal(
     if (role !== 'ADMIN') {
       return `Refused: ${who} is a Google Workspace delegated admin. Only a Warden ADMIN can sign out, revoke, suspend or remove persistence on an admin account. Nothing was done.`;
     }
+  }
+  return null;
+}
+
+/**
+ * The refusal for an AUTOMATIC suspension (the data-export watch) of `mailbox`, given the
+ * `gam info user <mailbox> quick` run — or null when it may proceed.
+ *
+ * Stricter than any operator: automatic containment never acts on ANY Workspace admin. A super
+ * admin is refused (as for everyone); a DELEGATED admin, which a Warden ADMIN may contain by
+ * hand, is refused here too — no person has looked, and "any admin role, however narrow" in a
+ * school tenant includes the IT staff who would respond. Everything else adminCheckRefusal fails
+ * closed on (a GAM that failed, timed out or printed something unreadable, an alias whose primary
+ * is another account) is a refusal here as well.
+ */
+export function autoContainRefusal(
+  mailbox: string,
+  r: { code: number; timedOut?: boolean; stdout: string; out?: string }
+): string | null {
+  const base = adminCheckRefusal(mailbox, r, 'suspend', 'ADMIN');
+  if (base) return base;
+  const who = String(mailbox ?? '').trim().toLowerCase();
+  const st = parseAdminStatus(r.stdout);
+  if (!st) return `Refused: could not confirm ${who} is not a Google Workspace admin. Nothing was done.`;
+  if (st.superAdmin || st.delegatedAdmin) {
+    return (
+      `Refused: ${who} holds a Google Workspace admin role. Automatic containment never acts on an admin ` +
+      'account; a Warden ADMIN can contain it from the account check, or handle it in the Google Admin console. Nothing was done.'
+    );
   }
   return null;
 }

@@ -333,6 +333,15 @@ describe('runOne — the operator is re-checked when a SWEEP actually runs', () 
     expect(lastUpdate()).toMatchObject({ status: 'REFUSED' });
   });
 
+  it('an exposure measurement (0.1.31) whose operator was demoted is REFUSED and audited as such — not as a sweep', async () => {
+    db.wardenJob.findFirst.mockResolvedValue({ ...base, kind: 'FORWARD_EXPOSURE', query: 'pat.example@example.org', argsJson: '{"itemId":"f1"}' });
+    db.wardenUser.findUnique.mockResolvedValue({ ...OP, role: 'ANALYST' });
+    await runOne();
+    expect(lastUpdate()).toMatchObject({ status: 'REFUSED', summary: expect.stringMatching(/no longer a RESPONDER or ADMIN/) });
+    expect(audits('forward_exposure_refused')).toHaveLength(1);
+    expect(audits('sweep_refused')).toHaveLength(0);
+  });
+
   it('does not gate a read-only SCOPE on the operator', async () => {
     db.wardenJob.findFirst.mockResolvedValue({ ...base, kind: 'SCOPE', query: 'subject:"x"' });
     db.wardenUser.findUnique.mockResolvedValue({ ...OP, disabled: true });
@@ -682,6 +691,42 @@ describe('runOne — query sweep ceilings and protections at execution', () => {
     expect(used.protectInternalSenders).toBe(true);
     expect(used.protectedSubjects).toEqual(expect.arrayContaining(['[Phish Alert]', 'DO NOT OPEN', 'Phishing Alert', 'Heads Up']));
     expect(db.wardenFinding.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { jobId: 'scope1' } }));
+    expect(lastUpdate()).toMatchObject({ status: 'DONE' });
+  });
+});
+
+/**
+ * 0.1.37: every GAM run a job makes is ledgered as the worker's, with the job's id, kind and operator
+ * (src/lib/gam-context.ts) — the job page and /gam-runs read them by jobId.
+ */
+describe('runOne — the GAM run ledger context', () => {
+  it('runs each job under the worker context: its id, its kind and its operator', async () => {
+    const { currentGamContext } = await import('./gam-context');
+    let seen: unknown = 'not called';
+    db.wardenJob.findFirst.mockResolvedValue({ ...base, kind: 'SCOPE', query: 'subject:"x"' });
+    gam.runScope.mockImplementation(async () => {
+      seen = currentGamContext();
+      return { exitCode: 60, timedOut: false, completed: true, logPath: 's.csv' };
+    });
+    files.set('s.csv', HEADER);
+    await runOne();
+    expect(seen).toEqual({ role: 'worker', caller: 'SCOPE', jobId: 'j1', jobKind: 'SCOPE', operator: 'responder@example.org' });
+    expect(currentGamContext()).toBeUndefined();
+  });
+
+  it('an operator that cannot be read is recorded by id — attribution, never a gate', async () => {
+    const { currentGamContext } = await import('./gam-context');
+    let seen: unknown;
+    db.wardenJob.findFirst.mockResolvedValue({ ...base, kind: 'SCOPE', query: 'subject:"x"' });
+    db.wardenUser.findUnique.mockRejectedValueOnce(new Error('db hiccup'));
+    gam.runScope.mockImplementation(async () => {
+      seen = currentGamContext();
+      return { exitCode: 60, timedOut: false, completed: true, logPath: 's.csv' };
+    });
+    files.set('s.csv', HEADER);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await runOne();
+    expect(seen).toMatchObject({ role: 'worker', jobId: 'j1', operator: 'op1' });
     expect(lastUpdate()).toMatchObject({ status: 'DONE' });
   });
 });

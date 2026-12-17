@@ -70,7 +70,10 @@ export const SENSITIVE_KEYS = new Set([
   'gamServiceAccountPath',
   'aiCommand',
   'smtpPassword',
+  // notify.webhookUrl and health.pingUrl (0.1.30): the URL IS the credential — anyone holding a
+  // healthchecks-style ping URL can mark the check healthy, and a webhook URL can post into the channel.
   'webhookUrl',
+  'pingUrl',
   'reportingToken',
   'userEventsToken',
   // Was missing: marked sensitive in FIELDS, described as 'Encrypted at rest' in the UI, and
@@ -120,9 +123,33 @@ export function decryptFields<T extends Record<string, unknown>>(obj: T): T {
   }) as T;
 }
 
+/**
+ * Sensitive values that are URLs whose secret is the path or query (a ping id, a webhook token). Shown
+ * back as their scheme and host only, so an operator can tell which service is set without the page
+ * carrying any of the token — the generic mask keeps the last three characters, which here are token.
+ */
+export const SECRET_URL_KEYS = new Set(['pingUrl', 'webhookUrl']);
+
 /** Mask every sensitive value, at any depth, before anything reaches the browser. */
 export function maskFields<T extends Record<string, unknown>>(obj: T): T {
-  return walk(obj, (k, v) => (SENSITIVE_KEYS.has(k) ? maskSecret(v) : undefined)) as T;
+  return walk(obj, (k, v) =>
+    SECRET_URL_KEYS.has(k) ? maskUrlSecret(v) : SENSITIVE_KEYS.has(k) ? maskSecret(v) : undefined
+  ) as T;
+}
+
+/**
+ * "https://hc-ping.example/••••••••" for a set secret URL; '' for an unset one. Never any of the path,
+ * query or user info. Contains "••", so posting it back unchanged keeps the stored value
+ * (settings-form.ts patchFromForm).
+ */
+export function maskUrlSecret(v: string | undefined): string {
+  if (!v) return '';
+  try {
+    const u = new URL(v);
+    return `${u.protocol}//${u.host}/••••••••`;
+  } catch {
+    return '••••••••';
+  }
 }
 
 /** Masked rendering for the Settings UI — never send a decrypted secret to the browser. */

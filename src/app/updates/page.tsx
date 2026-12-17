@@ -8,6 +8,7 @@ import { WARDEN_VERSION } from '@/lib/version';
 import { fmtTs } from '@/lib/time';
 import { PendingButton } from '@/components/PendingButton';
 import { ArrowUpCircle, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -50,7 +51,7 @@ export default async function UpdatesPage() {
   return (
     <div className="max-w-3xl space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Updates</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Updates <HelpTip id="page.updates" /></h1>
         <p className="text-sm text-text-muted">
           Whether a newer Warden has shipped, and what changed — so you can read the changelog
           before you upgrade. Warden never installs anything itself; upgrading is a command you

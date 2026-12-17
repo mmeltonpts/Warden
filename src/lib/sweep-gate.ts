@@ -415,6 +415,12 @@ export function sweepQueryReason(query: string, protectedSubjects: readonly unkn
  * stolen ADMIN session can raise is not a ceiling.
  */
 export const SWEEP_MAX_MAILBOXES_DEFAULT = 500;
+/**
+ * The most mailboxes a sweep can name at all, whatever the host sets: gam-target.ts GAM_TARGET_MAX_LIST, the longest
+ * `users a,b,…` list the GAM launcher runs (0.1.37). A copy, because this module stays free of value imports (the scope
+ * page bundles it); sweep-gate.test.ts checks the two are equal.
+ */
+export const SWEEP_MAX_MAILBOXES_HARD = 500;
 export const SWEEP_MAX_PER_MAILBOX_DEFAULT = 50;
 /**
  * Minutes after its scope finishes that a query sweep may still run from it. The ceilings above
@@ -440,10 +446,15 @@ function envInt(env: Env, key: string, fallback: number): number {
   return /^\d+$/.test(raw) && Number(raw) >= 1 ? Number(raw) : fallback;
 }
 
-/** The host's ceilings: the defaults above unless the host environment overrides them. */
+/**
+ * The host's ceilings: the defaults above unless the host environment overrides them. The mailbox ceiling can only be
+ * LOWERED past 500 (0.1.37): the GAM launcher refuses a `users a,b,…` list longer than GAM_TARGET_MAX_LIST, so a host
+ * value above it is held to it here — the preview gate then refuses an over-cap sweep up front (REFUSED, audited),
+ * instead of offering it and the run failing as an ERROR.
+ */
 export function sweepCaps(env: Env = process.env): SweepLimits {
   return {
-    maxMailboxes: envInt(env, 'WARDEN_SWEEP_MAX_MAILBOXES', SWEEP_MAX_MAILBOXES_DEFAULT),
+    maxMailboxes: Math.min(envInt(env, 'WARDEN_SWEEP_MAX_MAILBOXES', SWEEP_MAX_MAILBOXES_DEFAULT), SWEEP_MAX_MAILBOXES_HARD),
     maxPerMailbox: envInt(env, 'WARDEN_SWEEP_MAX_PER_MAILBOX', SWEEP_MAX_PER_MAILBOX_DEFAULT),
     maxScopeAgeMinutes: envInt(env, 'WARDEN_SWEEP_MAX_SCOPE_AGE_MIN', SWEEP_MAX_SCOPE_AGE_MIN_DEFAULT)
   };

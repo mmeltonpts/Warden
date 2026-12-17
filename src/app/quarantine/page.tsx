@@ -5,9 +5,10 @@ import Link from 'next/link';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
-import { freshnessFor } from '@/lib/freshness';
+import { freshnessForJob } from '@/lib/freshness';
 import { IngestStatus } from '@/components/IngestStatus';
 import { ShieldBan } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,7 +38,7 @@ export default async function QuarantinePage({
   const { view = 'open', rule } = await searchParams;
 
   const s = await getSettings(prisma);
-  const fresh = await freshnessFor(prisma, 'quarantine', s.schedule.quarantineMinutes ?? 10);
+  const fresh = await freshnessForJob(prisma, s, 'quarantine');
 
   /**
    * History. Marking a row used to drop it out of the default view with no obvious way
@@ -115,7 +116,7 @@ export default async function QuarantinePage({
     <div className="max-w-6xl space-y-4">
       <header className="space-y-1">
         <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <ShieldBan size={18} /> Quarantine
+          <ShieldBan size={18} /> Quarantine <HelpTip id="page.quarantine" />
         </h1>
         <p className="text-sm text-text-muted">
           Messages your content-compliance rules held before delivery. They never reached a

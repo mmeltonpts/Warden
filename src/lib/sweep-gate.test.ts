@@ -312,10 +312,17 @@ describe('sweep ceilings — host env only, never a UI value', () => {
     expect(sweepCaps({})).toEqual({ maxMailboxes: 500, maxPerMailbox: 50, maxScopeAgeMinutes: 60 });
   });
 
-  it('honours the host overrides', () => {
+  it('honours the host overrides — the mailbox ceiling only up to 500 (0.1.37: the GAM launcher refuses a longer list)', () => {
     expect(sweepCaps({
       WARDEN_SWEEP_MAX_MAILBOXES: '1400', WARDEN_SWEEP_MAX_PER_MAILBOX: '100', WARDEN_SWEEP_MAX_SCOPE_AGE_MIN: '120'
-    })).toEqual({ maxMailboxes: 1400, maxPerMailbox: 100, maxScopeAgeMinutes: 120 });
+    })).toEqual({ maxMailboxes: 500, maxPerMailbox: 100, maxScopeAgeMinutes: 120 });
+    expect(sweepCaps({ WARDEN_SWEEP_MAX_MAILBOXES: '300' }).maxMailboxes).toBe(300);
+  });
+
+  it("the hard mailbox ceiling is the GAM launcher's list limit", async () => {
+    const { SWEEP_MAX_MAILBOXES_HARD } = await import('./sweep-gate');
+    const { GAM_TARGET_MAX_LIST } = await import('./gam-target');
+    expect(SWEEP_MAX_MAILBOXES_HARD).toBe(GAM_TARGET_MAX_LIST);
   });
 
   it('falls back to the defaults — never to "no limit" — on a malformed override', () => {
@@ -342,7 +349,8 @@ describe('sweep ceilings — host env only, never a UI value', () => {
   it('sweepLimits pairs the host ceilings with the clamped per-mailbox value', () => {
     expect(sweepLimits({ maxToTrashPerMailbox: 25 }, {})).toEqual({ maxMailboxes: 500, maxPerMailbox: 25, maxScopeAgeMinutes: 60 });
     expect(sweepLimits({ maxToTrashPerMailbox: 9999 }, {})).toEqual({ maxMailboxes: 500, maxPerMailbox: 50, maxScopeAgeMinutes: 60 });
-    expect(sweepLimits(undefined, { WARDEN_SWEEP_MAX_MAILBOXES: '800' })).toEqual({ maxMailboxes: 800, maxPerMailbox: 50, maxScopeAgeMinutes: 60 });
+    expect(sweepLimits(undefined, { WARDEN_SWEEP_MAX_MAILBOXES: '800' })).toEqual({ maxMailboxes: 500, maxPerMailbox: 50, maxScopeAgeMinutes: 60 });
+    expect(sweepLimits(undefined, { WARDEN_SWEEP_MAX_MAILBOXES: '200' })).toEqual({ maxMailboxes: 200, maxPerMailbox: 50, maxScopeAgeMinutes: 60 });
   });
 });
 
@@ -605,9 +613,12 @@ describe('sweepCapReason / sweepPrerequisiteReason — the per-sweep ceilings', 
     expect(sweepCapReason(shape(3, 26, 'busy@example.org'), limits)).toMatch(/busy@example\.org holds 26 .* over the 25 .*hand-picked/);
   });
 
-  it('a host override raises the mailbox ceiling', () => {
+  it('a host override above 500 does not raise the mailbox ceiling past what the GAM launcher runs (0.1.37): refused up front', () => {
     const raised = sweepLimits({ maxToTrashPerMailbox: 25 }, { WARDEN_SWEEP_MAX_MAILBOXES: '1400' });
-    expect(sweepCapReason(shape(1360, 1), raised)).toBeNull();
+    expect(sweepCapReason(shape(500, 1), raised)).toBeNull();
+    expect(sweepCapReason(shape(600, 1), raised)).toMatch(/reaches 600 mailboxes.*at most 500/);
+    const lowered = sweepLimits({ maxToTrashPerMailbox: 25 }, { WARDEN_SWEEP_MAX_MAILBOXES: '100' });
+    expect(sweepCapReason(shape(101, 1), lowered)).toMatch(/at most 100/);
   });
 
   it('is skipped when no shape is given (the hand-picked path), and the older checks still come first', () => {

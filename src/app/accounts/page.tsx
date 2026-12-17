@@ -3,6 +3,7 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { checkTarget, MAX_MAILBOX_LENGTH } from '@/lib/response-actions';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,7 +56,7 @@ export default async function AccountsPage({
   return (
     <div className="max-w-4xl space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Account check</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Account check <HelpTip id="page.accounts" /></h1>
         <p className="text-sm text-text-muted">
           Filters, forwarding, delegates, app passwords and OAuth scopes for one mailbox.
           Read-only.
@@ -97,7 +98,7 @@ export default async function AccountsPage({
             className="w-full rounded border bg-bg-elevated px-3 py-1.5 text-sm mono"
           />
         </label>
-        <button className="btn btn-primary">Run check</button>
+        <button className="btn btn-primary">Run check</button> <HelpTip id="action.run-check" />
       </form>
 
       <div className="card text-sm">

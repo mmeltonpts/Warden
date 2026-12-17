@@ -23,8 +23,17 @@ ExecStart=/usr/bin/npx tsx scripts/tick.ts
 # rules and reports no error.
 Environment=HOME=/var/lib/warden
 
-# Read-only by design: these jobs raise flags and fill queues. None of them suspends an
-# account, resets a password, or deletes mail.
+# These jobs raise flags and fill queues. None of them resets a password or deletes mail.
+# ONE may suspend an account: the data-export watch in 'suspend' mode, and only when root adds
+# a drop-in to THIS unit (EnvironmentFile above is writable by the warden user, so the gate must
+# not live there — a gate variable found in /opt/warden/.env closes it):
+#   /etc/systemd/system/warden-loginscan.service.d/20-autocontain.conf
+#     [Service]
+#     Environment=WARDEN_ALLOW_AUTOCONTAIN=1
+#     #Environment=WARDEN_AUTOCONTAIN_MAX_PER_HOUR=2
+#     #Environment=WARDEN_AUTOCONTAIN_MAX_PER_DAY=5
+#   then: sudo systemctl daemon-reload
+# Without it, that watch only records "would suspend" and alerts.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

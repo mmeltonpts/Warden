@@ -24,15 +24,25 @@
  * report into a domain-wide scope in a single query.
  *
  * Read-only against Google.
+ *
+ * FAILS LOUDLY (review C1). The alert read is judged by GAM's exit code and by the shape of what
+ * it printed (src/lib/gam-read.ts, src/lib/alert-center.ts): a 403 from Alert Center, a revoked
+ * scope, a timeout, a refused GAM path, empty output or an error page all THROW, so the scheduler
+ * records the run as FAILED and every page shows the failed-scan banner. Only a completed run that
+ * printed the CSV header and no rows is "no alerts". It used to resolve with whatever stdout held
+ * and call an empty read "no alerts returned" — a green status over an ingest that had stopped.
  */
 import { PrismaClient, WardenAlertState } from '@prisma/client';
 import { spareConfirmed } from '../src/lib/triage-guards';
-import { spawn } from 'node:child_process';
 import { getSettings } from '../src/lib/settings';
-import { assertGamPath } from '../src/lib/gam';
+import { GAM_NO_ENTITIES_FOUND } from '../src/lib/gam';
+import { gamRaw, gamRead, gamFailure, type GamRawResult } from '../src/lib/gam-read';
+import { alertsOutputProblem, parseAlertTypeList, isAlwaysNotify } from '../src/lib/alert-center';
+import { errText } from '../src/lib/errors';
 import { splitCsv } from '../src/lib/worker';
 import { extractPayloadHosts, extractPayloadUrls, dedupeKey, parseReportBody } from '../src/lib/reports';
 import { lookupIp, classifyOrg } from '../src/lib/rdap';
+import { runByHand } from './cli-context';
 
 const prisma = new PrismaClient();
 
@@ -70,22 +80,14 @@ function argDays(): number | null {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
 }
 
-/** stderr inherited, never left as an unread pipe — see CLAUDE.md. */
-function gam(gamPath: string, args: string[], timeoutMs = 900_000): Promise<string> {
-  return new Promise((resolve) => {
-    // gamPath is an ADMIN-editable setting; a refused path REJECTS — a failure, not 0 alerts.
-    assertGamPath(gamPath);
-    let out = '';
-    const c = spawn(gamPath, args, { stdio: ['ignore', 'pipe', 'inherit'] });
-    const t = setTimeout(() => c.kill('SIGKILL'), timeoutMs);
-    c.stdout.on('data', (d) => (out += d));
-    c.on('error', () => resolve(out));
-    c.on('close', () => {
-      clearTimeout(t);
-      resolve(out);
-    });
-  });
-}
+/** The Alert Center read: one API listing, so 15 minutes is generous. */
+const ALERTS_TIMEOUT_MS = 900_000;
+/** One reporter's message, looked up by Message-ID. */
+const BODY_TIMEOUT_MS = 120_000;
+
+const NO_ALERTS = () => ({
+  stored: 0, suppressed: 0, asReports: 0, merged: 0, fetched: 0, bodyFetchFailed: 0, newIds: [] as string[]
+});
 
 function asDate(v: string | undefined): Date | null {
   if (!v) return null;
@@ -99,21 +101,32 @@ export async function run(opts: { days?: number } = {}) {
   const cfg = s.alerts;
   if (!cfg.enabled) {
     console.log('Alert Center ingestion is disabled in Settings.');
-    return { stored: 0, suppressed: 0, asReports: 0, merged: 0, fetched: 0, newIds: [] as string[] };
+    return { ...NO_ALERTS(), disabled: true as const };
   }
 
   const days = argDays() ?? cfg.lookbackDays;
   const since = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
   const wanted = (cfg.types ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
   const excluded = (cfg.excludeTypes ?? '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+  // Google's tenant-admin alerts (alerts.alwaysNotifyTypes) are stored whatever the include and
+  // exclude lists say: an always-email type a filter silently dropped would never be emailed.
+  const alwaysTypes = parseAlertTypeList(cfg.alwaysNotifyTypes ?? '');
 
   console.log(`fetching alerts created since ${since}`);
-  const csv = await gam(s.gamPath, ['print', 'alerts', 'filter', `createTime >= "${since}"`]);
+  // Throws when GAM did not complete (exit code, timeout, refused path): the tick records FAILED.
+  const csv = await gamRead(s.gamPath, ['print', 'alerts', 'filter', `createTime >= "${since}"`], {
+    label: 'Alert Center read',
+    timeoutMs: ALERTS_TIMEOUT_MS
+  });
+  // A completed run can still print an error page or nothing at all; neither is "no alerts".
+  const why = alertsOutputProblem(csv);
+  if (why) throw new Error(`Alert Center read: ${why}. This is NOT "no alerts" — the alerts could not be read.`);
 
-  const lines = csv.split(/\r?\n/).filter(Boolean);
+  const lines = csv.split(/\r?\n/).filter((l) => l.trim());
   if (lines.length < 2) {
-    console.log('no alerts returned');
-    return { stored: 0, suppressed: 0, asReports: 0, merged: 0, fetched: 0, newIds: [] as string[] };
+    // GAM completed and printed only the header: a genuine zero, and the only one.
+    console.log('no alerts returned (GAM completed; header only)');
+    return NO_ALERTS();
   }
   const header = splitCsv(lines[0]);
   const idx = new Map(header.map((h, i) => [h, i]));
@@ -127,6 +140,8 @@ export async function run(opts: { days?: number } = {}) {
   let asReports = 0;
   let suppressed = 0;
   let fetched = 0;
+  /** Reported-message lookups GAM could not complete. The alert itself is stored; the body is retried next run. */
+  let bodyFetchFailed = 0;
   let merged = 0;
   /** Report-to-alert mirrors that left a confirmed alert verdict as it was. */
   let heldConfirmed = 0;
@@ -153,7 +168,7 @@ export async function run(opts: { days?: number } = {}) {
     // lands in the queue instead of being silently skipped. An include list fails by going
     // quiet, which is the failure this whole tool exists to prevent.
     const lower = type.toLowerCase();
-    if (excluded.includes(lower) || (wanted.length && !wanted.includes(lower))) {
+    if (!isAlwaysNotify(type, alwaysTypes) && (excluded.includes(lower) || (wanted.length && !wanted.includes(lower)))) {
       skippedTypes.set(type, (skippedTypes.get(type) ?? 0) + 1);
       continue;
     }
@@ -277,14 +292,26 @@ export async function run(opts: { days?: number } = {}) {
       // we have the real message, its own From is the honest sender; Google's value is kept in
       // the body header, labelled, so the grouping is still visible.
       let realFrom: string | undefined;
+      /** Set when GAM could not read the reporter's mailbox — a failure, never "the message is gone". */
+      let fetchFailure: string | null = null;
       const alreadyFetched = existingReport?.bodyText?.includes(BODY_MARKER) ?? false;
       if (cfg.fetchBodies && data.rfcMessageId && !alreadyFetched) {
-        realBody = await gam(
+        const got: GamRawResult = await gamRaw(
           s.gamPath,
           ['user', data.recipient, 'show', 'messages',
            'query', `rfc822msgid:${data.rfcMessageId} in:anywhere`, 'showbody'],
-          120_000
-        );
+          BODY_TIMEOUT_MS
+        ).catch((e) => ({ out: '', stderr: '', code: -1, timedOut: false, spawnError: errText(e, 200) }));
+        // Exit 60 (no entities) on one mailbox is "no such message": deleted since, which the
+        // fallback text says. Anything else that did not complete is a failed lookup — the body is
+        // not stored (so the next run tries again) and the report says the mailbox could not be read.
+        fetchFailure = got.code === GAM_NO_ENTITIES_FOUND && !got.timedOut ? null : gamFailure(got, BODY_TIMEOUT_MS);
+        if (fetchFailure) {
+          bodyFetchFailed++;
+          console.warn(`alert ${alertId}: could not read the reported message from ${data.recipient} — ${fetchFailure}`);
+        } else {
+          realBody = got.out;
+        }
         if (realBody.trim()) {
           const own = [s.domains.staff, s.domains.students].filter(Boolean);
           hosts = extractPayloadHosts(realBody, own);
@@ -329,8 +356,11 @@ export async function run(opts: { days?: number } = {}) {
         payloadUrls: JSON.stringify(urls),
         bodyText: realBody.trim()
           ? `${header}\n${BODY_MARKER}\n${realBody.slice(0, 64_000)}`
-          : `${header}\n(The message itself could not be retrieved from the reporter's mailbox — ` +
-            `it may have been deleted, or body fetching is off in Settings.)\n`
+          : fetchFailure
+            ? `${header}\n(Warden could not read the reporter's mailbox to retrieve the message: ` +
+              `${fetchFailure.slice(0, 300)}. This is a failed lookup, not a missing message; the next ingest tries again.)\n`
+            : `${header}\n(The message itself could not be retrieved from the reporter's mailbox — ` +
+              `it may have been deleted, or body fetching is off in Settings.)\n`
       };
 
       // Did this same person already report this same message through the Phish Alert
@@ -390,6 +420,7 @@ export async function run(opts: { days?: number } = {}) {
 
   console.log(`\n${seen} alerts returned, ${written} stored, ${asReports} also filed as reports`);
   if (heldConfirmed) console.log(`${heldConfirmed} report verdict(s) not mirrored onto an alert already confirmed`);
+  if (bodyFetchFailed) console.warn(`${bodyFetchFailed} reported message(s) could not be read from the reporter's mailbox; retried next run`);
   if (byType.size) {
     console.log('\nstored by type:');
     for (const [t, n] of [...byType.entries()].sort((a, b) => b[1] - a[1])) {
@@ -403,13 +434,13 @@ export async function run(opts: { days?: number } = {}) {
     }
   }
 
-  return { stored: written, suppressed, asReports, merged, fetched, newIds };
+  return { stored: written, suppressed, asReports, merged, fetched, bodyFetchFailed, newIds };
 }
 
 // CLI entry point only. Importing this module (tick.ts does) must not run anything.
 if (process.argv[1]?.includes('ingest-alerts')) {
-  run()
+  runByHand('ingest-alerts', () => run())
     .then((r) => { if (r && typeof r !== 'string') console.log(JSON.stringify(r)); })
-    .catch((e) => { console.error(e); process.exitCode = 1; })
+    .catch((e) => { console.error(errText(e, 1000)); process.exitCode = 1; })
     .finally(() => prisma.$disconnect());
 }

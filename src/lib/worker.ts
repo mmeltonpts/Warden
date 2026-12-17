@@ -16,6 +16,8 @@ import { getSettings, notifyRecipients, type WardenSettings } from './settings';
 import { isOwnTraffic } from './hunt';
 import { sendMail, sweepNotice, verifyAlert } from './mailer';
 import { errText } from './errors';
+import { delivery, trySend } from './notice';
+import { trustedGateEnv } from './app-env';
 import {
   runScope, runSweepInMailboxes, runVerify, parseSweepResult, assertSweepSafe,
   protectiveSuffix, ACCOUNT_CHECKS, flagsFromAccountCheck, parseAccountCheck,
@@ -26,7 +28,13 @@ import {
   protectedFindingReason, enforceSweepProtections, scopeShape, sweepTargetMailboxes, sweepLimits, sweepPrerequisiteReason,
   unprotectedBuiltInSubjects, BARE_ADDRESS, inDomain, namesDomain
 } from './sweep-gate';
-import { spawn } from 'node:child_process';
+import { doAdminDependency } from './admin-dependency-run';
+import { doForwardExposure, ExposureRefusedError } from './forward-exposure-run';
+import { oauthClassOptions } from './scope-classes';
+import { gamRaw, type GamRawResult } from './gam-read';
+import { withGamContext } from './gam-context';
+import { sweepAbandonedRuns } from './gam-ledger';
+import { effectiveJobTimeoutSeconds } from './gam-ledger-settings';
 import path from 'node:path';
 
 type G = typeof globalThis & { wardenWorker?: { running: boolean; stop: boolean } };
@@ -258,7 +266,7 @@ async function doScope(job: { id: string; domainKey: string; query: string | nul
     completed: r.completed && !bad,
     logPath: r.logPath,
     summary: r.timedOut
-      ? `TIMED OUT after ${s.scanTimeoutSeconds}s — ${counted.length} messages captured before the cutoff. This is a floor, not a total.`
+      ? `TIMED OUT after ${effectiveJobTimeoutSeconds(s.scanTimeoutSeconds)}s — ${counted.length} messages captured before the cutoff. This is a floor, not a total.`
       : !r.completed
         ? `GAM exited ${r.exitCode} — ${counted.length} messages captured before it stopped. This is a floor, not a total.`
         : bad
@@ -349,7 +357,7 @@ async function resolvePicks(
  * (WARDEN_SWEEP_ALLOW_PROTECTED_SUBJECTS=1) and an ADMIN removed it from the list.
  */
 function internalSenderNote(s: WardenSettings): string {
-  const lifted = unprotectedBuiltInSubjects(s);
+  const lifted = unprotectedBuiltInSubjects(s, trustedGateEnv());
   return (
     (s.protectInternalSenders ? '' : ' — INTERNAL SENDERS NOT PROTECTED (host allows it; Settings has it off)') +
     (lifted.length ? ` — BUILT-IN SUBJECTS NOT PROTECTED: ${lifted.join(', ')} (host allows it; Settings removed them)` : '')
@@ -454,7 +462,7 @@ async function measureSweepAgainstScope(
     select: { mailbox: true, sender: true, subject: true }
   });
   // A job row without a creation time (never from the database) is measured at execution.
-  const why = sweepPrerequisiteReason(parent, rows.length, scopeShape(rows, s), sweepLimits(s), new Date(), job.createdAt ?? null);
+  const why = sweepPrerequisiteReason(parent, rows.length, scopeShape(rows, s), sweepLimits(s, trustedGateEnv()), new Date(), job.createdAt ?? null);
   if (why) throw new UnsafeQueryError(`Sweep refused: ${why}`);
   return sweepTargetMailboxes(rows, s);
 }
@@ -465,7 +473,9 @@ async function doSweep(job: {
 }) {
   // Applied here as well as in getSettings: this is the call that reaches GAM, so it does not rely
   // on its caller for the responder protections or the per-mailbox ceiling (`max_to_trash`).
-  const s = enforceSweepProtections(await getSettings(prisma));
+  // With the host env as root set it: a WARDEN_SWEEP_ALLOW_* in the app's own .env unlocks nothing
+  // (and refuses the sweep outright at the destructive gate in gam.ts).
+  const s = enforceSweepProtections(await getSettings(prisma), trustedGateEnv());
 
   // Hand-picked mode: the operator ticked exact messages on a scope result, so the job carries
   // finding ids instead of a query. Those are resolved and screened here (resolvePicks), then
@@ -534,13 +544,16 @@ async function doSweep(job: {
     },
     s.consoleUrl
   );
-  await sendMail(s.mail, await notifyRecipients(prisma), msg.subject, msg.text, {
+  // sendMail never rejects (the old `.catch` was dead code). A team email that did not go is said on the
+  // job itself, so the result page shows it; the sweep's VERIFY and the needs-a-human queue carry on.
+  const teamMail = delivery(await trySend(async () => sendMail(s.mail, await notifyRecipients(prisma), msg.subject, msg.text, {
     throttleKey: `sweep-${job.id}`
-  }).catch(() => undefined);
+  })));
+  const noteTeam = teamMail.kind === 'failed' ? ` · the team email about this sweep was ${teamMail.why}` : '';
 
   // Email each affected user (opt-in), from what GAM actually trashed per mailbox.
   const notified = await notifySweptUsers(s, sweptMailboxCounts(out));
-  const noteUsers = notified ? ` · ${notified} user${notified === 1 ? '' : 's'} emailed` : '';
+  const noteUsers = (notified ? ` · ${notified} user${notified === 1 ? '' : 's'} emailed` : '') + noteTeam;
 
   return {
     exitCode: r.exitCode,
@@ -593,7 +606,7 @@ async function doVerify(job: {
 
   const op = await prisma.wardenUser.findUnique({ where: { id: job.operatorId } });
   const detail = unknown
-    ? `INCONCLUSIVE — ${bad ? `GAM finished but its output could not be read (${bad})` : `GAM ${r.timedOut ? `was killed at the ${s.scanTimeoutSeconds}s timeout` : `exited ${r.exitCode}`}; ${rows.length} rows parsed before it stopped`}. This is NOT a clean result.`
+    ? `INCONCLUSIVE — ${bad ? `GAM finished but its output could not be read (${bad})` : `GAM ${r.timedOut ? `was killed at the ${effectiveJobTimeoutSeconds(s.scanTimeoutSeconds)}s timeout` : `exited ${r.exitCode}`}; ${rows.length} rows parsed before it stopped`}. This is NOT a clean result.`
     : clean
       ? 'clean'
       : `${rows.length} copies survived the sweep`;
@@ -614,6 +627,10 @@ async function doVerify(job: {
   // Alert on survivors AND on inconclusive runs. A clean verify is the expected outcome
   // and is the only one that stays quiet — silence must mean "checked and clear", never
   // "could not check".
+  // A verify that is not clean emails the team — and the job says whether that email went, because
+  // silence from the mailer is what "checked and clear" looks like. The job is on the needs-a-human
+  // queue (src/lib/open-work.ts) until a person marks it handled, whether or not the email went.
+  let noteMail = '';
   if (!clean) {
     const msg = verifyAlert(
       {
@@ -624,9 +641,10 @@ async function doVerify(job: {
       },
       s.consoleUrl
     );
-    await sendMail(s.mail, await notifyRecipients(prisma), msg.subject, msg.text, {
+    const d = delivery(await trySend(async () => sendMail(s.mail, await notifyRecipients(prisma), msg.subject, msg.text, {
       throttleKey: `verify-${job.id}`
-    }).catch(() => undefined);
+    })));
+    if (d.kind === 'failed') noteMail = ` The team email about it was ${d.why} — tell the team another way.`;
   }
 
   return {
@@ -634,11 +652,11 @@ async function doVerify(job: {
     timedOut: r.timedOut,
     completed: gamOk,
     logPath: r.logPath,
-    summary: unknown
+    summary: (unknown
       ? `INCONCLUSIVE — verify did not complete (${bad ? 'output unreadable' : r.timedOut ? 'timed out' : `exit ${r.exitCode}`}). Re-run it; do not treat this as clean.`
       : clean
         ? 'CLEAN — nothing remains outside Trash'
-        : `${rows.length} copies STILL PRESENT outside Trash`
+        : `${rows.length} copies STILL PRESENT outside Trash`) + noteMail
   };
 }
 
@@ -667,7 +685,8 @@ async function doAccountCheck(job: { id: string; argsJson: string | null; operat
   const flags = flagsFromAccountCheck(blob);
   const report = parseAccountCheck(blob, {
     clientIds: new Set(s.oauthWatch.allowClientIds),
-    namePatterns: s.oauthWatch.allowNames
+    namePatterns: s.oauthWatch.allowNames,
+    flagClasses: oauthClassOptions(s.oauthWatch).flag
   });
 
   // Enumerating one named person's filters, delegates, app passwords and OAuth grants is
@@ -694,42 +713,40 @@ async function doAccountCheck(job: { id: string; argsJson: string | null; operat
     ? `INCONCLUSIVE — ${failed.join(', ')} did not complete, so this is not a clean result. ${line}`
     : report.verdict === 'review'
       ? `REVIEW — ${line}`
-      : `CLEAN — no filters, forwarding, delegates, app passwords, or mail-capable apps you need to question. ${line}`;
+      : `CLEAN — no filters, forwarding, delegates, app passwords, or apps with mail or admin access you need to question. ${line}`;
 
   return { exitCode: failed.length ? 1 : 0, timedOut, completed: failed.length === 0, logPath, summary };
 }
 
+/** One account-check read: killed after this long. */
+const ACCOUNT_CHECK_TIMEOUT_MS = 300_000;
+
 /**
- * Both streams are drained, so this cannot deadlock the way a bare `spawn` would.
+ * One account-check read, stdout and stderr merged as text in arrival order, through gamRaw (runGam,
+ * the one GAM launcher, 0.1.37): both streams drained, so this cannot deadlock the way a bare `spawn`
+ * would; stdin closed; killed at ACCOUNT_CHECK_TIMEOUT_MS; the run ledger's start row written first.
  *
  * It now also returns whether the command SUCCEEDED. It used to resolve with whatever text
  * it had and discard the exit code entirely, so a GAM that failed produced a short error
  * string, matched none of the persistence patterns, and was reported as
- * "clean — no persistence indicators" for an account nobody had actually checked.
+ * "clean — no persistence indicators" for an account nobody had actually checked. A GAM that
+ * could not start, or was never started (a refused shape, or a start the ledger could not
+ * record — no record, no run), is exit -1 with an "ERROR:" text: a check that did not complete.
+ * Exported so the launch guard (gam-launch-guard.test.ts) can drive it.
  */
-function gamCapture(
+export async function gamCapture(
   gamPath: string,
   args: string[]
 ): Promise<{ text: string; exitCode: number; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    let out = '';
-    let timedOut = false;
-    const c = spawn(gamPath, args);
-    const timer = setTimeout(() => {
-      timedOut = true;
-      c.kill('SIGKILL');
-    }, 300_000);
-    c.stdout.on('data', (d) => (out += d));
-    c.stderr.on('data', (d) => (out += d));
-    c.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({ text: `ERROR: ${e.message}`, exitCode: -1, timedOut });
-    });
-    c.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ text: out, exitCode: code ?? -1, timedOut });
-    });
-  });
+  let r: GamRawResult;
+  try {
+    r = await gamRaw(gamPath, args, ACCOUNT_CHECK_TIMEOUT_MS, { mergeStderr: true, label: 'Account check' });
+  } catch (e) {
+    return { text: `ERROR: ${errText(e)}`, exitCode: -1, timedOut: false };
+  }
+  if (r.spawnError) return { text: `ERROR: ${r.spawnError}`, exitCode: -1, timedOut: r.timedOut };
+  if (r.tooLarge) return { text: 'ERROR: GAM printed more than this process can hold, so it was stopped', exitCode: -1, timedOut: r.timedOut };
+  return { text: r.out, exitCode: r.code, timedOut: r.timedOut };
 }
 
 /** A SWEEP whose operator may no longer run one. Refused like an unsafe query, with an audit row. */
@@ -751,6 +768,20 @@ async function assertOperatorMaySweep(operatorId: string): Promise<void> {
   if (!op) throw new OperatorNotAuthorisedError('Sweep refused: the operator account no longer exists.');
   if (op.disabled) throw new OperatorNotAuthorisedError(`Sweep refused: ${op.email} was disabled after this sweep was queued.`);
   if (op.role === 'ANALYST') throw new OperatorNotAuthorisedError(`Sweep refused: ${op.email} is now ANALYST (read-only).`);
+}
+
+/**
+ * The job's operator as the GAM run ledger records it: the account's address, or its id when the account cannot be
+ * read. Attribution, never a gate — the SWEEP's own operator check is assertOperatorMaySweep.
+ */
+async function jobOperatorName(operatorId: string): Promise<string> {
+  try {
+    const op = await prisma.wardenUser.findUnique({ where: { id: operatorId }, select: { email: true } });
+    return op?.email ?? operatorId;
+  } catch (e) {
+    console.error(`[warden] could not read a job's operator for the GAM run ledger (recording the id): ${errText(e)}`);
+    return operatorId;
+  }
 }
 
 export async function runOne(): Promise<boolean> {
@@ -776,14 +807,25 @@ export async function runOne(): Promise<boolean> {
 
   try {
     if (job.kind === 'SWEEP') await assertOperatorMaySweep(job.operatorId);
-    let res: { exitCode: number; timedOut: boolean; completed: boolean; logPath: string; summary: string };
-    switch (job.kind) {
-      case 'SCOPE': res = await doScope(job); break;
-      case 'SWEEP': res = await doSweep(job); break;
-      case 'VERIFY': res = await doVerify(job); break;
-      case 'ACCOUNT_CHECK': res = await doAccountCheck(job); break;
-      default: throw new Error(`unknown job kind ${job.kind}`);
-    }
+    type JobResult = { exitCode: number; timedOut: boolean; completed: boolean; logPath: string; summary: string; resultJson?: string };
+    // Every GAM run this job makes is ledgered as the worker's, with the job's id, kind and operator
+    // (src/lib/gam-context.ts), so the job page and /gam-runs can show which runs were this job's.
+    const operator = await jobOperatorName(job.operatorId);
+    const res: JobResult = await withGamContext({ role: 'worker', caller: job.kind, jobId: job.id, jobKind: job.kind, operator }, async (): Promise<JobResult> => {
+      switch (job.kind) {
+        case 'SCOPE': return doScope(job);
+        case 'SWEEP': return doSweep(job);
+        case 'VERIFY': return doVerify(job);
+        case 'ACCOUNT_CHECK': return doAccountCheck(job);
+        // Read-only "safe to suspend?" report (src/lib/admin-dependency-run.ts). INCOMPLETE when any
+        // read did not complete, so the page can never show CLEAR over a read that failed.
+        case 'ADMIN_DEPENDENCY': return doAdminDependency(job);
+        // Read-only exposure count for one external forward (src/lib/forward-exposure-run.ts): REFUSED when
+        // the operator, the item or its domain no longer allow it; INCOMPLETE when any count is UNKNOWN.
+        case 'FORWARD_EXPOSURE': return doForwardExposure(job);
+        default: throw new Error(`unknown job kind ${job.kind}`);
+      }
+    });
 
     /**
      * DONE means GAM finished. It used to mean "the function returned", which is not the
@@ -803,12 +845,14 @@ export async function runOne(): Promise<boolean> {
         exitCode: res.exitCode,
         timedOut: res.timedOut,
         summary: res.summary,
-        logPath: res.logPath
+        logPath: res.logPath,
+        ...(res.resultJson !== undefined ? { resultJson: res.resultJson } : {})
       }
     });
   } catch (e) {
     const refused =
-      e instanceof UnsafeQueryError || e instanceof DestructiveDisabledError || e instanceof OperatorNotAuthorisedError;
+      e instanceof UnsafeQueryError || e instanceof DestructiveDisabledError || e instanceof OperatorNotAuthorisedError ||
+      e instanceof ExposureRefusedError;
     await prisma.wardenJob.update({
       where: { id: job.id },
       data: {
@@ -822,7 +866,8 @@ export async function runOne(): Promise<boolean> {
       await prisma.wardenAudit.create({
         data: {
           operator: op?.email ?? job.operatorId,
-          action: 'sweep_refused',
+          // A refused exposure measurement is not a refused sweep; the audit page tells them apart.
+          action: job.kind === 'FORWARD_EXPOSURE' ? 'forward_exposure_refused' : 'sweep_refused',
           query: job.query,
           detail: errText(e, 500)
         }
@@ -869,6 +914,14 @@ export function startWorker() {
         }
       })
       .catch(() => undefined);
+
+    /**
+     * The GAM runs those jobs were making died with the process, so their start rows have no end row. Each one
+     * older than its timeout + 10 minutes gets an `abandoned` end row (src/lib/gam-ledger.ts); the key watch's
+     * reconcile treats an abandoned run as lasting its whole timeout. Never throws; the tick runs the same sweep.
+     */
+    const swept = await sweepAbandonedRuns(new Date()).catch((e: unknown) => ({ abandoned: 0, error: errText(e) }));
+    if (swept.abandoned) console.warn(`[warden] marked ${swept.abandoned} GAM run(s) with no end as abandoned`);
 
     while (!g.wardenWorker?.stop) {
       try {

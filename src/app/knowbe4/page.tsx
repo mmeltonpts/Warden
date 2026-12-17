@@ -3,6 +3,7 @@ import { fmtDate } from '@/lib/time';
 import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { GraduationCap, TriangleAlert, ShieldCheck, Users2 } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -94,7 +95,7 @@ export default async function KnowBe4Page() {
   return (
     <div className="space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">KnowBe4</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">KnowBe4 <HelpTip id="page.knowbe4" /></h1>
         <p className="text-sm text-text-muted">
           Mirrored from KSAT {day(account.syncedAt)}. KSAT is the system of record; this is a
           cache, kept locally so it can be joined against Warden&rsquo;s own data.

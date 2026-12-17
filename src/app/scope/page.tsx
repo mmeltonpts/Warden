@@ -3,8 +3,10 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { sweepCaps, sweepLimits } from '@/lib/sweep-gate';
+import { trustedGateEnv } from '@/lib/app-env';
 import { AlertTriangle } from 'lucide-react';
 import { QueryBuilder } from './QueryBuilder';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,7 +27,10 @@ export default async function ScopePage({
 
   const s = await getSettings(prisma);
   // The per-sweep ceilings a scope will be held to if it is swept, shown up front (S3).
-  const limits = sweepLimits(s);
+  // The host's ceilings as root set them: a WARDEN_SWEEP_* in the application's own .env is not
+  // shown as a limit (it refuses every sweep instead — see src/lib/host-gate.ts).
+  const gateEnv = trustedGateEnv();
+  const limits = sweepLimits(s, gateEnv);
   const iocs = await prisma.wardenIoc.findMany({
     where: { kind: 'LURE_STRING' },
     orderBy: { addedAt: 'desc' },
@@ -54,7 +59,7 @@ export default async function ScopePage({
   return (
     <div className="max-w-4xl space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Scope</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Scope <HelpTip id="page.scope" /></h1>
         <p className="text-sm text-text-muted">
           Read-only. Counts and enumerates matching mail so you can see what a sweep would
           touch before anything is trashed.
@@ -83,7 +88,7 @@ export default async function ScopePage({
               <option value="students">{s.domains.students}</option>
             </select>
           </label>
-          <button className="btn btn-primary">Run scope</button>
+          <button className="btn btn-primary">Run scope</button> <HelpTip id="action.run-scope" />
           <span className="text-xs text-text-muted">
             A full-domain scan takes 8–15 minutes.
           </span>
@@ -116,7 +121,7 @@ export default async function ScopePage({
               looking for a way around it. A copy that arrives in another mailbox after the scope
               is not swept; the verify reports it, and a fresh scope picks it up. The messages per
               mailbox is the Settings value, which can be raised up to the host ceiling of{' '}
-              {sweepCaps().maxPerMailbox}; the mailbox ceiling, that maximum and the time window are
+              {sweepCaps(gateEnv).maxPerMailbox}; the mailbox ceiling, that maximum and the time window are
               set on the host, not in Settings.
             </p>
           </div>

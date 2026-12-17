@@ -27,6 +27,19 @@ export function isPublicPath(pathname: string): boolean {
 }
 
 /**
+ * Reachable without a session for a GET only, by EXACT path (0.1.33): the console's public TLS
+ * certificate (src/app/api/tls/certificate). Every TLS handshake already sends it, and admins meet the
+ * browser's certificate warning before they can sign in — the sign-in page links here. No prefix, no
+ * other method. Must equal TLS_CERT_DOWNLOAD_PATH in lib/tls-cert.ts (that file cannot be imported on
+ * the edge).
+ */
+const PUBLIC_GET_PATHS: readonly string[] = ['/api/tls/certificate'];
+
+export function isPublicGet(method: string, pathname: string): boolean {
+  return method === 'GET' && PUBLIC_GET_PATHS.includes(pathname);
+}
+
+/**
  * The pathname, stamped on every request this middleware passes through, for currentUser():
  * server components cannot otherwise tell which page they render, and an account that must
  * change its password may reach only /password (security review S5). `set` OVERWRITES a
@@ -44,7 +57,7 @@ function pass(req: NextRequest): NextResponse {
 
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  if (isPublicPath(pathname)) return pass(req);
+  if (isPublicPath(pathname) || isPublicGet(req.method, pathname)) return pass(req);
   if (req.cookies.get(SESSION_COOKIE)?.value) return pass(req);
 
   // No session cookie. API routes get a JSON 401 (never an HTML redirect); pages go to /login.

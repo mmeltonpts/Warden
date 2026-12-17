@@ -565,3 +565,68 @@ describe('verifyIdsArgs / parseIdLabels — the hand-pick read-back', () => {
     expect(parseIdLabels('').size).toBe(0);
   });
 });
+
+import { runTrashSelected, assertDestructiveAllowed } from './gam';
+import { clearAppEnvCache } from './app-env';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import nodePath from 'node:path';
+
+/**
+ * 0.1.27: a host gate written into the application's own .env (systemd EnvironmentFile= overrides
+ * the root-owned drop-in, and the warden user can write it) closes the destructive gate at BOTH
+ * call sites, with a message that says where to move it — even when the process sees the value.
+ */
+describe('the destructive gate and the application .env', () => {
+  const withAppEnv = (text: string, fn: () => void | Promise<void>) => async () => {
+    const dir = mkdtempSync(nodePath.join(tmpdir(), 'warden-gam-gate-'));
+    writeFileSync(nodePath.join(dir, '.env'), text);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    clearAppEnvCache();
+    vi.stubEnv('WARDEN_ALLOW_DESTRUCTIVE', '1');
+    try {
+      await fn();
+    } finally {
+      vi.unstubAllEnvs();
+      cwd.mockRestore();
+      clearAppEnvCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it('WARDEN_ALLOW_DESTRUCTIVE in .env refuses the query sweep before anything else', withAppEnv('WARDEN_ALLOW_DESTRUCTIVE=1\n', () => {
+    expect(() => runSweepInMailboxes(S, ['a@example.org'], 'subject:"Pension review"', 'j1')).toThrow(DestructiveDisabledError);
+    expect(() => runSweepInMailboxes(S, ['a@example.org'], 'subject:"Pension review"', 'j1')).toThrow(/set in the application's \.env.*10-destructive\.conf/);
+  }));
+
+  it('a WARDEN_SWEEP_* limit in .env refuses sweeps — the raised ceiling is never used', withAppEnv('WARDEN_SWEEP_MAX_MAILBOXES=99999\n', () => {
+    vi.stubEnv('WARDEN_SWEEP_MAX_MAILBOXES', '99999');
+    expect(() => assertDestructiveAllowed()).toThrow(/WARDEN_SWEEP_MAX_MAILBOXES.*sweep limit set there is never used/);
+    expect(() => runSweepInMailboxes(S, ['a@example.org'], 'subject:"Pension review"', 'j1')).toThrow(DestructiveDisabledError);
+  }));
+
+  it('refuses the hand-picked path too', withAppEnv('export WARDEN_SWEEP_ALLOW_INTERNAL_SENDERS=1\n', async () => {
+    await expect(runTrashSelected(S, [{ mailbox: 'a@example.org', id: 'abc' }])).rejects.toThrow(DestructiveDisabledError);
+  }));
+
+  it('an .env without gate variables changes nothing', withAppEnv('DATABASE_URL=postgres://x\nSESSION_SECRET=s\n', () => {
+    expect(() => assertDestructiveAllowed()).not.toThrow();
+  }));
+});
+
+/**
+ * Review: the indicator hunt's stderr carries "(N/M)" per mailbox, and \b500\b matched "(500/1363)",
+ * so any walk that failed past mailbox 401 was "transient" and ran twice more.
+ */
+describe('isTransientGamError — progress counters are not status codes', () => {
+  const progress = Array.from({ length: 1360 }, (_, i) => `Got 0 Messages for u${i}@example.org (${i + 1}/1360)`).join('\n');
+  it('a deterministic failure after a long walk is not transient', () => {
+    expect(isTransientGamError(`${progress}\nERROR: u700@example.org: Service not enabled`)).toBe(false);
+    expect(isTransientGamError('Got 500 Messages for u1@example.org (12/1360)\nERROR: Invalid query')).toBe(false);
+  });
+  it('a real transient error at the end of a walk still is', () => {
+    expect(isTransientGamError(`${progress}\nERROR: 503: Service unavailable`)).toBe(true);
+    expect(isTransientGamError(`${progress}\nUser: u9@example.org, Messages Failed: 429: rateLimitExceeded (9/1360)`)).toBe(true);
+    expect(isTransientGamError('HttpError 502 when requesting …')).toBe(true);
+  });
+});

@@ -14,6 +14,7 @@ import {
   canTransition, confirmedIn, isConfirmed, parseState, readNote, spareConfirmed, transitionDetail, triageErrorText
 } from '@/lib/triage-guards';
 import { PendingButton } from '@/components/PendingButton';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -250,7 +251,7 @@ export default async function ReportDetail({
       </Link>
 
       <header className="space-y-1">
-        <h1 className="text-lg font-semibold">{report.originalSubject || '(no subject parsed)'}</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">{report.originalSubject || '(no subject parsed)'} <HelpTip id="page.report" /></h1>
         <div className="text-sm text-text-muted">
           Reported by <span className="mono">{report.reporter}</span> on{' '}
           {fmtTs(report.reportedAt)}
@@ -331,6 +332,7 @@ export default async function ReportDetail({
               </button>
             </form>
           ))}
+          <HelpTip id="states.reports" />
         </div>
       )}
 

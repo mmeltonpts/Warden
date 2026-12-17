@@ -3,6 +3,7 @@ import { currentUser } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { getSettings } from '@/lib/settings';
 import { AssistantChat } from './AssistantChat';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,7 +31,7 @@ export default async function AssistantPage() {
   return (
     <div className="max-w-3xl space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Assistant</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Assistant <HelpTip id="page.assistant" /></h1>
         <p className="text-sm text-text-muted">
           Ask Claude about an incident, a report, sign-in flags or a campaign. It runs on this
           host as the <span className="mono">warden</span> user (your Claude subscription, no API

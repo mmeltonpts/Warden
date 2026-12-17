@@ -9,6 +9,7 @@ import { getSettings } from '@/lib/settings';
 import { sendMail, welcomeNotice, passwordResetNotice } from '@/lib/mailer';
 import { holdOnce, takeOnce } from '@/lib/onetime';
 import { UserPlus, KeyRound, ShieldCheck } from 'lucide-react';
+import { HelpTip } from '@/components/HelpTip';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,7 +39,7 @@ export default async function UsersPage({
   }
   const { created, t, error, mail, mailerr } = await searchParams;
   // Single-use: a refresh must not show the password again.
-  const pw = takeOnce(t);
+  const pw = takeOnce(t, me.id);
 
   const MAIL_NOTE: Record<string, string> = {
     sent: 'Notification email delivered.',
@@ -90,7 +91,7 @@ export default async function UsersPage({
     }).catch((e) => ({ status: 'error' as const, error: errText(e) }));
     const q = new URLSearchParams({
       created: email,
-      t: holdOnce(password),
+      t: holdOnce(password, u.id),
       mail: mail.status,
       ...('error' in mail && mail.error ? { mailerr: mail.error.slice(0, 200) } : {})
     });
@@ -179,7 +180,7 @@ export default async function UsersPage({
     }).catch((e) => ({ status: 'error' as const, error: errText(e) }));
     const q = new URLSearchParams({
       created: target.email,
-      t: holdOnce(password),
+      t: holdOnce(password, u.id),
       mail: mail.status,
       ...('error' in mail && mail.error ? { mailerr: mail.error.slice(0, 200) } : {})
     });
@@ -237,7 +238,7 @@ export default async function UsersPage({
 
     const q = new URLSearchParams({
       created: target.email,
-      t: holdOnce(password),
+      t: holdOnce(password, u.id),
       mail: mail.status,
       ...('error' in mail && mail.error ? { mailerr: mail.error.slice(0, 200) } : {})
     });
@@ -247,7 +248,7 @@ export default async function UsersPage({
   return (
     <div className="max-w-5xl space-y-5">
       <header>
-        <h1 className="text-lg font-semibold">Users</h1>
+        <h1 className="flex items-center gap-1.5 text-lg font-semibold">Users <HelpTip id="page.users" /></h1>
         <p className="text-sm text-text-muted">
           Anyone here can reach a console that deletes mail across every staff and student
           mailbox in the district. Grant ANALYST by default and promote deliberately.
@@ -262,7 +263,7 @@ export default async function UsersPage({
       {created && !pw && (
         <div className="card text-sm" style={{ borderColor: 'rgb(var(--warning) / 0.5)' }}>
           <strong className="text-warning">
-            The password for {created} has already been shown and cannot be displayed again.
+            The password for {created} cannot be displayed again.
           </strong>
           <p className="mt-1 text-text-muted">
             The account exists and is in the table below. If it was not written down, use
@@ -280,7 +281,7 @@ export default async function UsersPage({
               <strong>Password for {created}</strong>
               <div className="mono mt-1 rounded bg-bg-elevated px-3 py-2 text-base">{pw}</div>
               <p className="mt-1 text-xs text-text-muted">
-                Shown once &mdash; reloading this page will not show it again. It is stored only
+                Shown once &mdash; reloading this page after a few seconds will not show it again. It is stored only
                 as a bcrypt hash, it is not in this page&rsquo;s URL, and it reaches no log.
                 Nobody, including an admin, can recover it later. Send it over something
                 other than email. It works for one sign-in only: they must choose their own

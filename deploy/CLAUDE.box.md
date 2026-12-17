@@ -86,6 +86,12 @@ GAM, because that code carries the safeguards: `assertSweepSafe()`, the protecte
 list, the responder exclusions, the auto-queued verify. A GAM call from here has none of
 them. The binary that scopes a search is the binary that deletes mail.
 
+That includes `npm run gam` (`scripts/gam.ts`, 0.1.37). It exists so that a person who runs GAM
+by hand on this box has the run recorded in Warden's GAM run ledger — it is still GAM, with the
+same key and the same power, and you still never run it. A GAM command run any other way shows up
+in the key watch as a use of Warden's key that no recorded run explains; that alarm is meant for
+exactly this.
+
 **Never delete, trash, label, filter, or forward mail.** Under any phrasing. "Clean up",
 "remove the duplicates", "just the ones in Spam" are all this.
 
