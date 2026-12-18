@@ -2662,6 +2662,22 @@ CA's root.
   the process's connections were busy for 10 seconds, usually one stuck query: restart the unit if it repeats.
   Since 0.1.47 every database error names its code; a `P` code is Prisma's own (look it up in Prisma's error
   reference).
+- **A fresh install stopped at its first migrate: `20260923_alert_states` … `relation "WardenAlert" does not exist`
+  (P3018), or on a retry `P3009` naming `20260923_alert_states`** — 0.1.47 and earlier could not install onto an empty
+  database (README, *Upgrading to 0.1.48*). Only an install that never finished its first migrate has this; one that
+  has ever run is unaffected. Upgrading is not enough on its own: Prisma does not undo a failed migration, and that one
+  had already created the `WardenAlertState` type. With the 0.1.48 or later tree, drop that type, mark the migration
+  rolled back, and migrate again:
+  - VM: run `sudo bash deploy/install.sh` from the new tree (it copies it in, then stops at the same migration), then
+    `cd /opt/warden && echo 'DROP TYPE IF EXISTS "WardenAlertState";' | sudo -u warden npx prisma db execute --stdin`
+    and `cd /opt/warden && sudo -u warden npx prisma migrate resolve --rolled-back 20260923_alert_states`, then
+    `sudo bash deploy/install.sh` again.
+  - Docker, with the new image: `echo 'DROP TYPE IF EXISTS "WardenAlertState";' | docker compose run --rm -T warden npx prisma db execute --stdin`,
+    then `docker compose run --rm warden npx prisma migrate resolve --rolled-back 20260923_alert_states`, then
+    `docker compose up -d`.
+
+  The migrate then runs to the end, and the history keeps the failed attempt as a rolled-back row (Prisma's normal
+  record of it). The failed migration created nothing but that type, so there is nothing else to clean up.
 - **"Sweep refused: scopes on sender only"** — add a subject, a quoted lure phrase, or a
   message id; or use *Pick exact messages* instead.
 - **"Destructive operations are disabled"** — sweeps need `WARDEN_ALLOW_DESTRUCTIVE=1` in the

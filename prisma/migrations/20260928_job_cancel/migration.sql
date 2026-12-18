@@ -1,11 +1,7 @@
--- Let an operator withdraw a queued job.
+-- Moved to 20260928_job_withdraw in 0.1.48, unchanged, so a fresh install adds CANCELLED to
+-- "WardenJobStatus" after INCOMPLETE, as every upgraded install did. An install that applied
+-- it here keeps its row and already has the value.
 --
--- The worker runs one job at a time, so a sweep queued by mistake sat behind whatever was
--- running with no way to stop it from the console — `grep -rn "cancel|abort|stop|undo"`
--- across src/app returned nothing.
---
--- QUEUED only, deliberately. Killing GAM partway through a SWEEP would leave an unknown
--- number of messages trashed and no way to establish which, which is worse than either
--- outcome it sits between.
-
-ALTER TYPE "WardenJobStatus" ADD VALUE IF NOT EXISTS 'CANCELLED';
+-- Left in place, doing nothing, so the history still matches the directory and a release copied
+-- over an older tree (copies never delete) cannot run the old statement a second time.
+SELECT 1;

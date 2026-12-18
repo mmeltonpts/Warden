@@ -1,30 +1,7 @@
--- CreateEnum
-CREATE TYPE "WardenReportState" AS ENUM ('NEW', 'TRIAGED', 'CONFIRMED_PHISH', 'KNOWN_GOOD', 'BENIGN', 'DUPLICATE');
-
--- CreateTable
-CREATE TABLE "WardenReport" (
-    "id" TEXT NOT NULL,
-    "msgId" TEXT NOT NULL,
-    "reporter" TEXT NOT NULL,
-    "reportedAt" TIMESTAMP(3) NOT NULL,
-    "reportedTo" TEXT,
-    "originalSender" TEXT,
-    "originalSubject" TEXT,
-    "payloadHosts" TEXT,
-    "state" "WardenReportState" NOT NULL DEFAULT 'NEW',
-    "notes" TEXT,
-    "reviewedBy" TEXT,
-    "reviewedAt" TIMESTAMP(3),
-    "incidentId" TEXT,
-    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT "WardenReport_pkey" PRIMARY KEY ("id")
-);
-
--- CreateIndex
-CREATE UNIQUE INDEX "WardenReport_msgId_key" ON "WardenReport"("msgId");
-CREATE INDEX "WardenReport_state_reportedAt_idx" ON "WardenReport"("state", "reportedAt");
-CREATE INDEX "WardenReport_originalSender_idx" ON "WardenReport"("originalSender");
-CREATE INDEX "WardenReport_originalSubject_idx" ON "WardenReport"("originalSubject");
-
--- AddForeignKey
-ALTER TABLE "WardenReport" ADD CONSTRAINT "WardenReport_incidentId_fkey" FOREIGN KEY ("incidentId") REFERENCES "WardenIncident"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+-- Moved to 20260923_0_reports in 0.1.48, unchanged, so a fresh install creates "WardenReport"
+-- before the migrations that use it (this name sorted after them). An install that applied it
+-- here keeps its row; the new migration finds the table and creates nothing.
+--
+-- Left in place, doing nothing, so the history still matches the directory and a release copied
+-- over an older tree (copies never delete) cannot run the old statements a second time.
+SELECT 1;

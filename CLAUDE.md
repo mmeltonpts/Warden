@@ -305,6 +305,14 @@ flag again.
 
 ## Codebase rules
 
+- **A migration's directory name sorts after every migration it needs.** Prisma applies pending migrations in
+  the byte order of their names, so a fresh install runs them in name order while an upgraded one ran them as
+  they were written. `20260923_alert_states` sorted before `20260923_alerts`, and every fresh install failed at
+  its first migrate for three months with no test noticing (fixed 0.1.48). Name a new one with today's date so
+  it sorts last; `migration-order.test.ts` fails on a use before the create. Never rename or delete an applied
+  migration: to move one, copy it to the new name with its statements guarded to create only what is missing,
+  and leave the old one as `SELECT 1;` (0.1.48 did three). A failed migration is not rolled back: anything it
+  created before the failing statement stays.
 - **Cross-instance state pins to `globalThis`.** `instrumentation.ts` and route handlers do
   not reliably share a module instance. A second worker runs every job twice — for a SWEEP
   that means trashing mail twice and racing its own verify.

@@ -28,6 +28,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # The image runs the Node a VM install runs (deploy/install.sh NODE_MAJOR, 22), and only a
+      # long-term release. Dependabot offered 25 (#24, closed at 0.1.48). Move both together, by hand.
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

@@ -1,37 +1,7 @@
--- Google Workspace Alert Center ingestion.
+-- Moved to 20260923_1_alerts in 0.1.48, unchanged, so a fresh install creates "WardenAlert"
+-- before the migrations that use it (this name sorted after them). An install that applied it
+-- here keeps its row; the new migration finds the table and creates nothing.
 --
--- Gmail's own "Report phishing" forwards nothing anywhere; it only raises an alert. This
--- is a reporting channel completely separate from the Phish Alert Button, and 101
--- user-reported phishing alerts existed before Warden could read it.
-
-ALTER TABLE "WardenReport" ADD COLUMN "source" TEXT NOT NULL DEFAULT 'PAB';
-
-CREATE TABLE "WardenAlert" (
-    "alertId" TEXT NOT NULL,
-    "type" TEXT NOT NULL,
-    "source" TEXT,
-    "severity" TEXT,
-    "googleState" TEXT,
-    "createTime" TIMESTAMP(3) NOT NULL,
-    "startTime" TIMESTAMP(3),
-    "endTime" TIMESTAMP(3),
-    "email" TEXT,
-    "fromHeader" TEXT,
-    "ip" TEXT,
-    "subject" TEXT,
-    "recipient" TEXT,
-    "rfcMessageId" TEXT,
-    "bodySnippet" TEXT,
-    "attachmentSha" TEXT,
-    "messageCount" INTEGER NOT NULL DEFAULT 0,
-    "investigateLink" TEXT,
-    "state" "WardenReportState" NOT NULL DEFAULT 'NEW',
-    "notes" TEXT,
-    "reviewedBy" TEXT,
-    "reviewedAt" TIMESTAMP(3),
-    "ingestedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT "WardenAlert_pkey" PRIMARY KEY ("alertId")
-);
-
-CREATE INDEX "WardenAlert_type_createTime_idx" ON "WardenAlert"("type", "createTime");
-CREATE INDEX "WardenAlert_state_createTime_idx" ON "WardenAlert"("state", "createTime");
+-- Left in place, doing nothing, so the history still matches the directory and a release copied
+-- over an older tree (copies never delete) cannot run the old statements a second time.
+SELECT 1;

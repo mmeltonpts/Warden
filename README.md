@@ -2073,6 +2073,26 @@ Versions below 1.0 are marked pre-release.
     with it. The stopgap package for that API (`@typescript/typescript6`) brings its own TypeScript 6, which takes
     over `node_modules/.bin/tsc`, so `npx tsc` and CI would quietly keep checking with 6. Dependabot ignores
     TypeScript majors until the guard moves to TypeScript 7's own API.
+- **Upgrading to 0.1.48:** nothing to do by hand on a VM or Docker install. The deploy applies three migrations that
+  change nothing on a database that already has Warden's tables. **A fresh install works again.** Prisma applies
+  migrations in the byte order of their directory names, and three written on 2026-09-23 sorted before the ones they
+  need (`20260923_alert_states` altered "WardenAlert" before `20260923_alerts` created it). So from 0.1.0 to 0.1.47,
+  `docker compose up` and `install.sh` on an empty database stopped at the first migrate. Installs upgraded release by
+  release had applied them in the order they were written and never saw it.
+  - Moved, statements unchanged: `20260923_reports` → `20260923_0_reports`, `20260923_alerts` → `20260923_1_alerts`,
+    and `20260928_job_cancel` → `20260928_job_withdraw` (a fresh install listed the job states in a different order).
+    Each new one creates only what is missing, so an existing install runs it as a no-op. The old directories stay,
+    doing nothing, so the migration history still matches and 0.1.47 can still be rolled back to.
+  - Checked against PostgreSQL 16 with Prisma 7.10.1: a fresh install, and a copy of a live install's history
+    upgraded to 0.1.48, back to 0.1.47 and forward again, each ended with exactly the live database's tables, columns,
+    indexes, constraints and enum values.
+  - `src/lib/migration-order.test.ts` fails if a migration uses a table or type before the migration that creates it,
+    in name order, or if a fresh install's enum values differ from `prisma/schema.prisma`'s.
+  - A fresh install that already failed this way needs one type dropped before it can continue: RUNBOOK, *When
+    something will not run*.
+  - Dependabot no longer offers new Node majors for the Docker image (it offered Node 25, which is not a long-term
+    release). The image runs the same Node as a VM install (22); move both together, by hand. Dev-only type
+    definitions updated (Dependabot #25).
 
 ## Backup and recovery
 
