@@ -167,6 +167,13 @@ anyway. A lock on a protection covers the setting it keys on: the staff domain i
 
 **Trash, never delete.** Recoverable, and it stays available as evidence.
 
+**Warden's email never repeats what a content rule matched.** Warden's mail goes out through the district relay, so
+a rule that scans internal mail sees it. The quarantine digest quoted each held message's subject and the rule's
+matched words; on 2026-12-23 an estate-scam rule held the digest for those words, the next read emailed about that
+hold with the same words, and it looped every read for a day and a half — over 160 digests held, none delivered. The
+digest names only each rule and a count (0.1.49, `sync-quarantine.test.ts`); the details live on the Quarantine page.
+Any new email that is triggered by a hold must follow the same rule, or it can loop.
+
 **Measure a content rule against live mail before enabling it.** A superintendent-
 impersonation rule quarantined 164 legitimate replies in one day, and a later version
 caught student-safety alerts because two unrelated staff shared the impersonated

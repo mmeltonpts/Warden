@@ -222,7 +222,7 @@ export const HELP = {
   },
   'page.quarantine': {
     section: 'pages', title: 'Quarantine', href: '/quarantine',
-    body: 'Messages your content-compliance rules held before delivery, read from the Gmail delivery log; no scope can see them. Release or deny each one in the Admin console, then mark the row here. Rows that match a known indicator are listed first.'
+    body: 'Messages your content-compliance rules held before delivery, read from the Gmail delivery log; no scope can see them. Release or deny each one in the Admin console, then mark the row here. Rows that match a known indicator are listed first. The ADMIN email about new holds names only each rule and its count; the subjects, senders and matched words are here, because a rule that also scans internal mail would hold an email that repeated them. A Warden email listed here was held by your own rule: see the runbook, *Warden\'s own email held in quarantine*.'
   },
   'page.assistant': {
     section: 'pages', title: 'Assistant', href: '/assistant',

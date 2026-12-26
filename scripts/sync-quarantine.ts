@@ -176,10 +176,10 @@ export async function run() {
     key: NOTICE_PENDING_KEY,
     who: 'quarantine',
     enabled: s.quarantine?.notify !== false,
-    fresh: fresh.map((e) => holdLine(e.id, e.subject, e.sender, e.recipient ?? '', e.rules)),
+    fresh: fresh.map((e) => holdLine(e.id, e.rules)),
     loadCarried: async (ids) =>
       (await prisma.wardenQuarantine.findMany({ where: { id: { in: ids }, reviewedBy: null } })).map((q) =>
-        holdLine(q.id, q.subject, q.sender, q.recipient, parseRules(q.rules))
+        holdLine(q.id, parseRules(q.rules))
       ),
     build: (all) => quarantineEmail(all, s.consoleUrl),
     // ADMIN accounts only — NOT notifyRecipients(), which includes responders, analysts and
@@ -203,14 +203,19 @@ export async function run() {
 /** WardenSetting key holding the ids of holds whose ADMIN email has not gone yet. */
 export const NOTICE_PENDING_KEY = 'quarantine_notice_pending';
 
-interface HoldLine { id: string; subject: string | null; sender: string | null; recipient: string; rule: string; matched: string }
+/**
+ * What the ADMIN email says about one hold: which rule held it, and nothing from the message itself.
+ *
+ * The subject, the sender and the words the rule matched stay on the Quarantine page (0.1.49). The email quoted them,
+ * and a rule that also scans internal mail held the email for the same words — Warden's own mail goes out through the
+ * district relay like anyone's. The next read found that hold, emailed about it quoting the same words, and that was held
+ * too: one held "1 held in quarantine" every read for a day and a half, and no quarantine email reached an ADMIN.
+ */
+interface HoldLine { id: string; rule: string }
 
-function holdLine(
-  id: string, subject: string | null, sender: string | null, recipient: string,
-  rules: Array<{ quarantine?: boolean; name?: string; matched?: string[] }>
-): HoldLine {
+function holdLine(id: string, rules: Array<{ quarantine?: boolean; name?: string; matched?: string[] }>): HoldLine {
   const q = rules.find((r) => r.quarantine);
-  return { id, subject, sender, recipient, rule: q?.name ?? '', matched: (q?.matched ?? []).join(', ') };
+  return { id, rule: q?.name?.trim() || '' };
 }
 
 function parseRules(json: string): Array<{ quarantine?: boolean; name?: string; matched?: string[] }> {
@@ -222,22 +227,31 @@ function parseRules(json: string): Array<{ quarantine?: boolean; name?: string; 
   }
 }
 
-function quarantineEmail(rows: HoldLine[], baseUrl: string): Message {
+/**
+ * The ADMIN digest: how many each rule held, and a link. Never a held message's subject, sender, recipient or matched
+ * words — see HoldLine. Exported for its test, which checks none of them can reach the email.
+ */
+export function quarantineEmail(rows: HoldLine[], baseUrl: string): Message {
+  const byRule = new Map<string, number>();
+  for (const r of rows) {
+    const rule = r.rule || '(rule not named in the log)';
+    byRule.set(rule, (byRule.get(rule) ?? 0) + 1);
+  }
   const { text, html } = render({
     title: `${rows.length} message${rows.length === 1 ? '' : 's'} held in quarantine`,
     lede:
       'Your content-compliance rules held these before delivery. Nothing reached a mailbox. ' +
+      'The subjects, senders and what each rule matched are on the Quarantine page, not in this email: a rule that ' +
+      'also scans internal mail would hold this email for the same words. ' +
       'Release or deny in the Admin console; Warden cannot, because Google has no API for it.',
     blocks: [
       {
-        items: rows.slice(0, 20).map((e) => ({
-          title: e.subject ?? '(no subject)',
-          meta: `${e.sender ?? '?'} → ${e.recipient} · ${e.rule}`,
-          detail: e.matched || undefined,
+        items: [...byRule].sort((a, b) => b[1] - a[1]).map(([rule, n]) => ({
+          title: rule,
+          meta: `${n} held`,
           severity: 'high' as const
         }))
-      },
-      ...(rows.length > 20 ? [{ lines: [`…and ${rows.length - 20} more on the Quarantine page.`] }] : [])
+      }
     ],
     cta: { label: 'Open quarantine in Warden', href: `${baseUrl}/quarantine` },
     baseUrl

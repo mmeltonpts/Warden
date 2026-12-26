@@ -2370,6 +2370,31 @@ To find what is stuck: the failed-scan banner names the job and the email; **Job
 health** shows the job's last error; then check *Settings → Notifications* (the relay host, the
 "Send as" address, who is notified) and run `/setup` → Notifications → *Save & send a test email*.
 
+### Warden's own email held in quarantine
+
+**What it looks like:** the Quarantine page (or the Admin console's quarantine) lists Warden's own
+emails — "Warden: N held in quarantine", a sign-in verification, an alarm — held by one of your
+content-compliance rules, addressed to the ADMINs or the notification list. The relay accepted them, so
+Warden counts them as sent and shows no failure; they simply never arrive.
+
+**Why:** Warden's mail goes out through your relay like anyone's, so a rule that scans **internal** mail
+(not only mail from outside) sees it. A Warden email that names what a phish said can trip the rule that
+caught the phish. Before 0.1.49 this looped: the quarantine digest quoted the held message's subject and
+the words the rule matched, the rule held the digest, the next quarantine read found that hold and
+emailed about it with the same words, and so on every read. From 0.1.49 the digest names only each rule
+and how many it held, so it cannot repeat the loop. Other Warden emails (a phish report digest, a sweep
+result) can still quote a lure's subject; one of those held is a one-off, not a loop.
+
+**What to do:**
+1. In the Admin console (Apps → Google Workspace → Gmail → Compliance), open the rule named in the hold.
+   If it is aimed at outside mail, limit it to inbound mail from outside senders, the way an impersonation
+   rule is, or add Warden's *Send as* address (Settings → Notifications) to the rule's bypass list.
+2. Deny the held Warden emails in the Admin console quarantine (they are copies of alerts Warden can show
+   you on its own pages), then mark them reviewed on Warden's Quarantine page.
+3. Release any real message the same rule held while you are there.
+4. Do not name a rule after the words it matches: the digest names each rule, so a rule called
+   "DEAR BENEFICIARY" would still hold it.
+
 ## Host posture and the deploy key
 
 **Host posture** (`/posture`, ADMIN, in the navigation) checks how this host is set up — not an

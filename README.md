@@ -151,7 +151,7 @@ use under pressure, with the guard rails that incident showed were needed.
   it no longer loses it.
 - **Student VPN notices.** Queue student VPN sign-ins for the right building administrator to review, then send a handbook notice or dismiss. Never auto-sent.
 - **Quarantine.** Tracks messages held by your Gmail content-compliance rules. Visible to
-  admins only.
+  admins only. The email about new holds names each rule and its count, never what the held mail said.
 - **Help built in.** A searchable **Help** page and a small "?" beside every page heading,
   finding, triage state, account action and setting say what each one means, what "clear" looks
   like, and — for a button that changes Google — who may press it and how to undo it.
@@ -2093,6 +2093,18 @@ Versions below 1.0 are marked pre-release.
   - Dependabot no longer offers new Node majors for the Docker image (it offered Node 25, which is not a long-term
     release). The image runs the same Node as a VM install (22); move both together, by hand. Dev-only type
     definitions updated (Dependabot #25).
+- **Upgrading to 0.1.49:** nothing to do by hand. **The quarantine email no longer quotes held mail.** It listed
+  each held message's subject, sender, recipient and the words the rule matched. A content-compliance rule that also
+  scans internal mail held that email for the same words (Warden's mail goes out through your relay like anyone's),
+  the next quarantine read found the hold and emailed about it with the same words, and so on every read: no
+  quarantine email reached an ADMIN, and the quarantine filled with Warden's own digests. The email now names each
+  rule and how many messages it held, with a link; the subjects, senders and matched words are on the Quarantine
+  page.
+  - After the upgrade, the first read emails once about the last digest that was held, and that email arrives.
+  - Deny the held Warden digests in the Admin console and mark them reviewed on the Quarantine page. If the rule is
+    meant for outside mail, limit it to outside senders or add Warden's *Send as* address to its bypass list (RUNBOOK,
+    *Warden's own email held in quarantine*).
+  - Do not name a rule after the words it matches: the email names each rule.
 
 ## Backup and recovery
 

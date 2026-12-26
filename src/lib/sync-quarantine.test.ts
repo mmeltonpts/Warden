@@ -170,3 +170,53 @@ describe('sync-quarantine — the pull through the ledgered launcher', () => {
     expect(h.settings.has(CURSOR)).toBe(false);
   });
 });
+
+/**
+ * 0.1.49: the ADMIN email names each rule and how many it held — never a held message's subject, sender, recipient or
+ * the words the rule matched. It used to quote them, and a content rule that also scans internal mail held the email
+ * for the same words; the next read found that hold and emailed about it with the same words, every read, so no
+ * quarantine email reached an ADMIN for a day and a half. Invented data only.
+ */
+describe('sync-quarantine — the email carries nothing a content rule could match', () => {
+  const LEAKS = ['Inheritance of the late Mr Example', 'widow.example@example.net', 'teacher.example@example.org', 'kindly reply', 'DEAR BENEFICIARY', '203.0.113.9', 'lure.example.net'];
+  const hold = (over: Record<string, unknown> = {}) => ({
+    msgId: '<m1@example.net>', time: new Date('2026-12-23T14:02:39Z'), recipient: 'teacher.example@example.org',
+    sender: 'widow.example@example.net', subject: 'Inheritance of the late Mr Example', senderIp: '203.0.113.9', attachments: 0,
+    linkDomains: ['lure.example.net'], isSpam: false, quarantined: true,
+    rules: [{ name: 'Advance-fee scam', quarantine: true, matched: ['kindly reply', 'DEAR BENEFICIARY'] }],
+    ...over
+  });
+
+  it('a fresh hold is emailed as its rule and a count, and none of the message', async () => {
+    const { sendMail } = await import('./mailer');
+    vi.mocked(scanGmailLogFile).mockImplementationOnce(async (_f, _n, onEvent) => {
+      await onEvent(hold() as never);
+      await onEvent(hold({ msgId: '<m2@example.net>' }) as never);
+      await onEvent(hold({ msgId: '<m3@example.net>', rules: [{ name: 'Superintendent impersonation', quarantine: true, matched: ['DEAR BENEFICIARY'] }] }) as never);
+      return { rows: 3, matched: 3 };
+    });
+    expect(await run()).toMatch(/3 new holds/);
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    const [, to, subject, text, opts] = vi.mocked(sendMail).mock.calls[0] as [unknown, string[], string, string, { html: string }];
+    expect(to).toEqual(['it.lead@example.org']);
+    for (const body of [subject, text, opts.html]) {
+      for (const leak of LEAKS) expect(body.toLowerCase(), leak).not.toContain(leak.toLowerCase());
+    }
+    expect(subject).toMatch(/3 held in quarantine/);
+    expect(text).toContain('Advance-fee scam');
+    expect(text).toContain('2 held');
+    expect(text).toContain('Superintendent impersonation');
+    expect(text).toContain('1 held');
+    expect(text).toContain('https://warden.example.org/quarantine');
+    // Rules with the most holds first.
+    expect(text.indexOf('Advance-fee scam')).toBeLessThan(text.indexOf('Superintendent impersonation'));
+  });
+
+  it('the digest builder itself takes no message fields: a hold with no rule name says so', async () => {
+    const { quarantineEmail } = await import('../../scripts/sync-quarantine');
+    const m = quarantineEmail([{ id: 'q1', rule: '' }, { id: 'q2', rule: 'Advance-fee scam' }], 'https://warden.example.org');
+    expect(m.text).toContain('(rule not named in the log)');
+    expect(m.text).toContain('Advance-fee scam');
+    expect(m.subject).toMatch(/2 held in quarantine/);
+  });
+});

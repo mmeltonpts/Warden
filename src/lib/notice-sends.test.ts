@@ -66,7 +66,7 @@ const h = vi.hoisted(() => {
   };
   return {
     db, mk, settingsStore,
-    mail: { result: { status: 'sent', error: undefined as string | undefined }, sent: [] as Array<{ to: string[]; subject: string; text: string }> }
+    mail: { result: { status: 'sent', error: undefined as string | undefined }, sent: [] as Array<{ to: string[]; subject: string; text: string; html?: string }> }
   };
 });
 
@@ -146,8 +146,8 @@ vi.mock('./settings', async (orig) => {
 });
 vi.mock('./mailer', async (orig) => {
   const m = await orig<typeof import('./mailer')>();
-  const sendMail = vi.fn(async (_cfg: unknown, to: string[], subject: string, text: string) => {
-    h.mail.sent.push({ to, subject, text });
+  const sendMail = vi.fn(async (_cfg: unknown, to: string[], subject: string, text: string, opts?: { html?: string }) => {
+    h.mail.sent.push({ to, subject, text, html: opts?.html });
     return { ...h.mail.result };
   });
   return { ...m, sendMail, sendMessage: vi.fn(async (_c: unknown, to: string[], msg: { subject: string; text: string }) => sendMail(_c, to, msg.subject, msg.text)) };
@@ -255,7 +255,8 @@ describe('the pending-list detectors: a carried notice is retried, and a failure
         id: 'q1', subject: 'Wire transfer today', sender: 'ceo@example.net', recipient: 'ap@example.org', reviewedBy: null,
         rules: JSON.stringify([{ quarantine: true, name: 'Superintendent impersonation', matched: ['Jane Example'] }])
       }),
-      id: 'q1', text: 'Wire transfer today'
+      // 0.1.49: the rule and a count, never the held message's subject, sender or matched words (see the next test).
+      id: 'q1', text: 'Superintendent impersonation'
     }
   ];
 
@@ -305,6 +306,21 @@ describe('the pending-list detectors: a carried notice is retried, and a failure
     err.mockRestore();
     expect(pending(logins.NOTICE_PENDING_KEY)).toEqual(['l9']);
     expect(h.mail.sent.filter((m) => /risk/i.test(m.subject))).toHaveLength(0);
+  });
+
+  it('a carried quarantine hold is emailed as its rule and a count, never its subject, sender, recipient or matched words (0.1.49)', async () => {
+    h.db.wardenQuarantine.rows.push({
+      id: 'q1', subject: 'Wire transfer today', sender: 'ceo@example.net', recipient: 'ap@example.org', reviewedBy: null,
+      rules: JSON.stringify([{ quarantine: true, name: 'Superintendent impersonation', matched: ['Jane Example'] }])
+    });
+    h.settingsStore.set(quarantine.NOTICE_PENDING_KEY, JSON.stringify(['q1']));
+    await quarantine.run();
+    expect(h.mail.sent).toHaveLength(1);
+    const m = h.mail.sent[0];
+    for (const body of [m.subject, m.text, m.html ?? '']) {
+      for (const leak of ['Wire transfer today', 'ceo@example.net', 'ap@example.org', 'Jane Example']) expect(body, leak).not.toContain(leak);
+    }
+    expect(m.text).toContain('1 held');
   });
 
   it('quarantine mail goes to ADMIN accounts only, and none at all is a failure', async () => {
